@@ -1,0 +1,26 @@
+# Private data and model artifacts
+data/
+*.mp4
+*.avi
+*.mov
+*.mkv
+models/
+*.onnx
+*.pt
+*.safetensors
+*.gguf
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
