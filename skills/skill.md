@@ -60,19 +60,45 @@ dinov3-classifier download --model-id facebook/dinov3-vits16-pretrain-lvd1689m -
 
 The goal is to produce a balanced, audited dataset of a few hundred images with correct labels.
 
-### Label a random subset
+### Embed all frames first (cost optimization)
+
+DINOv3 feature extraction is fast (~2ms/frame on MPS, ~10ms on CPU). Embed all frames before labeling to enable strategic sampling:
+
+```bash
+dinov3-classifier embed \
+  --data-dir ./data/raw \
+  --model ./models/dinov3-vits16 \
+  --image-size 224x126 \
+  --output ./data/all_embeddings.npz
+```
+
+This caches 384-dim CLS tokens for every frame. 121K frames takes ~4 minutes on MPS.
+
+### Strategic sampling (minimize LLM cost)
+
+Instead of random sampling (which wastes LLM calls on near-duplicate frames), use embedding-based diversity sampling:
+
+```bash
+dinov3-classifier sample \
+  --embeddings ./data/all_embeddings.npz \
+  --count 200 \
+  --method diversity \
+  --output ./data/sample_round1.jsonl
+```
+
+This selects frames that are maximally spread in embedding space, covering the full visual variety with fewer LLM calls.
+
+### Label the selected subset
 
 ```bash
 dinov3-classifier label \
-  --data-dir ./data/raw \
-  --query "is the garage door open?" \
-  --count 100 \
-  --output ./data/labels_round1.jsonl
+  --sample-file ./data/sample_round1.jsonl \
+  --query "is any garage door open?" \
+  --output ./data/labels_round1.jsonl \
+  --model qwen/qwen3.5-35b-a3b
 ```
 
-The CLI sends each image to the local LLM with the query and records the response. Output is JSONL with `image`, `label`, `raw_response`, `confidence`.
-
-### Audit via contact sheets
+The CLI writes incrementally (flush after each image) and supports resume — if interrupted, re-run the same command to continue from where it stopped.
 
 ```bash
 dinov3-classifier contact-sheet \

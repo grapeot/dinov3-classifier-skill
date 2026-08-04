@@ -31,6 +31,7 @@ def cmd_label(args):
         base_url=args.base_url,
         model=args.model,
         seed=args.seed,
+        sample_file=args.sample_file,
     )
     return 0
 
@@ -223,18 +224,94 @@ def split_by_strata_pub(records, strata_key):
     return split_by_strata(records, strata_key)
 
 
+def cmd_extract_frames(args):
+    from .frame_extraction import extract_frames_batch
+    results = extract_frames_batch(
+        video_dir=args.video_dir,
+        output_dir=args.output,
+        fps=args.fps,
+        quality=args.quality,
+    )
+    total = sum(len(v) for v in results.values())
+    print(f"\nExtracted {total} frames from {len(results)} videos")
+    return 0
+
+
+def cmd_embed(args):
+    """Extract DINOv3 features for ALL frames in a directory and cache them."""
+    from pathlib import Path
+    import os
+    from .feature_extraction import DINOv3FeatureExtractor
+
+    data_dir = Path(args.data_dir)
+    extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    all_frames = sorted(
+        str(p) for p in data_dir.rglob("*") if p.suffix.lower() in extensions and p.is_file()
+    )
+    print(f"Found {len(all_frames)} images in {data_dir}")
+
+    image_size = parse_image_size(args.image_size) if args.image_size else None
+    extractor = DINOv3FeatureExtractor(args.model, device=args.device, image_size=image_size)
+
+    all_features = []
+    batch_size = args.batch_size
+    for i in range(0, len(all_frames), batch_size):
+        batch = all_frames[i : i + batch_size]
+        feats = extractor.extract_batch(batch)
+        all_features.append(feats)
+        if (i // batch_size) % 10 == 0:
+            print(f"  {i + len(batch)}/{len(all_frames)} done")
+
+    features = np.concatenate(all_features, axis=0)
+    print(f"Extracted {features.shape[0]} features, dim={features.shape[1]}")
+
+    # Save features + frame paths
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(output, features=features, paths=np.array(all_frames, dtype=object))
+    print(f"Saved to {output}")
+    return 0
+
+
+def cmd_sample(args):
+    """Strategic sample from cached embeddings to minimize LLM labeling cost."""
+    from .sampling import kmeans_pp_sample, cluster_sample
+
+    data = np.load(args.embeddings, allow_pickle=True)
+    features = data["features"]
+    paths = data["paths"]
+
+    if args.method == "diversity":
+        indices = kmeans_pp_sample(features, args.count, seed=args.seed)
+    elif args.method == "cluster":
+        indices = cluster_sample(features, args.clusters, per_cluster=args.per_cluster, seed=args.seed)
+    else:
+        raise ValueError(f"unknown method: {args.method}")
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with open(output, "w", encoding="utf-8") as f:
+        for idx in indices:
+            record = {"image": str(paths[idx]), "feature_index": int(idx)}
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    print(f"Sampled {len(indices)} frames from {len(features)} total -> {output}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(prog="dinov3-classifier", description="Build lightweight vision classifiers from unlabeled data")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_label = sub.add_parser("label", help="Label a subset of images using LM Studio")
-    p_label.add_argument("--data-dir", required=True)
+    p_label.add_argument("--data-dir", default=None)
     p_label.add_argument("--query", required=True)
     p_label.add_argument("--count", type=int, default=100)
     p_label.add_argument("--output", default=None)
     p_label.add_argument("--base-url", default="http://localhost:1234/v1")
-    p_label.add_argument("--model", default="qwen/qwen3-vl-35b")
+    p_label.add_argument("--model", default="qwen/qwen3.5-35b-a3b")
     p_label.add_argument("--seed", type=int, default=42)
+    p_label.add_argument("--sample-file", default=None, help="Pre-selected sample JSONL (from 'sample' command)")
     p_label.set_defaults(func=cmd_label)
 
     p_cs = sub.add_parser("contact-sheet", help="Generate contact sheets for label auditing")
@@ -293,6 +370,32 @@ def main():
     p_sp.add_argument("--strata", default="date")
     p_sp.add_argument("--output", required=True)
     p_sp.set_defaults(func=cmd_split)
+
+    p_ef = sub.add_parser("extract-frames", help="Extract frames from MP4 video files")
+    p_ef.add_argument("--video-dir", required=True, help="Directory containing MP4 files")
+    p_ef.add_argument("--output", required=True, help="Output directory for frames")
+    p_ef.add_argument("--fps", type=float, default=0.1, help="Frames per second (default: 0.1 = 1 per 10s)")
+    p_ef.add_argument("--quality", type=int, default=95, help="JPEG quality 1-100")
+    p_ef.set_defaults(func=cmd_extract_frames)
+
+    p_emb = sub.add_parser("embed", help="Extract DINOv3 features for all images in a directory")
+    p_emb.add_argument("--data-dir", required=True)
+    p_emb.add_argument("--model", required=True)
+    p_emb.add_argument("--image-size", default=None, help="e.g. 224 or 224x126")
+    p_emb.add_argument("--device", default="mps")
+    p_emb.add_argument("--batch-size", type=int, default=32)
+    p_emb.add_argument("--output", required=True)
+    p_emb.set_defaults(func=cmd_embed)
+
+    p_smp = sub.add_parser("sample", help="Strategic sample from cached embeddings")
+    p_smp.add_argument("--embeddings", required=True)
+    p_smp.add_argument("--count", type=int, default=100)
+    p_smp.add_argument("--method", choices=["diversity", "cluster"], default="diversity")
+    p_smp.add_argument("--clusters", type=int, default=20)
+    p_smp.add_argument("--per-cluster", type=int, default=5)
+    p_smp.add_argument("--seed", type=int, default=42)
+    p_smp.add_argument("--output", required=True)
+    p_smp.set_defaults(func=cmd_sample)
 
     args = parser.parse_args()
     return args.func(args)
