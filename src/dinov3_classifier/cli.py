@@ -21,6 +21,59 @@ def parse_image_size(s: str) -> int | tuple[int, int]:
     return int(s)
 
 
+def canonical_image_size(size: int | tuple[int, int] | str) -> str:
+    """Return a stable WxH string for cache and classifier provenance."""
+    parsed = parse_image_size(size) if isinstance(size, str) else size
+    if isinstance(parsed, tuple):
+        height, width = parsed
+        return f"{width}x{height}"
+    return f"{parsed}x{parsed}"
+
+
+def validate_embedding_provenance(probe, embeddings_path: str, declared_size: str | None = None) -> str:
+    """Require classifier and embedding cache image-size provenance to agree."""
+    cache = np.load(embeddings_path, allow_pickle=True)
+    cached_size = str(cache["image_size"].item()) if "image_size" in cache.files else None
+    probe_size = probe.metadata.get("image_size")
+    declared = canonical_image_size(declared_size) if declared_size else None
+    known = {size for size in (cached_size, probe_size, declared) if size}
+    if len(known) > 1:
+        raise ValueError(f"image-size provenance mismatch: cache={cached_size}, probe={probe_size}, declared={declared}")
+    if not cached_size and not declared:
+        raise ValueError("legacy embedding caches require --image-size provenance")
+    return known.pop()
+
+
+def load_manifest_features(
+    records: list[dict],
+    features_path: str | None,
+    embeddings_path: str | None,
+    split: str | None = None,
+):
+    """Load extracted features or select manifest rows from a universe embedding cache."""
+    source = np.load(embeddings_path or features_path, allow_pickle=True)
+    if embeddings_path:
+        paths = [str(path) for path in source["paths"]]
+        if len(paths) != len(set(paths)):
+            raise ValueError("embedding cache contains duplicate image paths")
+        path_to_index = {path: i for i, path in enumerate(paths)}
+        target_records = [record for record in records if split is None or record.get("split") == split]
+        missing = [record["image"] for record in target_records if record["image"] not in path_to_index]
+        if missing:
+            raise ValueError(f"{len(missing)} manifest images are missing from the embedding cache: {missing[:3]}")
+        indices = [path_to_index[record["image"]] for record in target_records]
+        return source["features"][indices], target_records
+
+    indices = source["indices"]
+    if len(indices) != len(source["features"]) or any(index < 0 or index >= len(records) for index in indices):
+        raise ValueError("feature indices do not match the manifest")
+    aligned_records = [records[i] for i in indices]
+    if split is None:
+        return source["features"], aligned_records
+    mask = np.array([record.get("split") == split for record in aligned_records])
+    return source["features"][mask], [record for record, keep in zip(aligned_records, mask) if keep]
+
+
 def cmd_label(args):
     from .labeling import label_subset
     label_subset(
@@ -38,9 +91,12 @@ def cmd_label(args):
 
 def cmd_contact_sheet(args):
     from .labeling import load_labels
+    from .data import validate_image_coverage
     from .contact_sheet import make_contact_sheet
     labels = load_labels(args.labels)
-    pages = make_contact_sheet(labels, args.output, grid_cols=args.cols, grid_rows=args.rows)
+    if args.expected:
+        validate_image_coverage(labels, load_labels(args.expected))
+    pages = make_contact_sheet(labels, args.output, grid_cols=args.cols, grid_rows=args.rows, blind=args.blind)
     print(f"Generated {len(pages)} contact sheet pages in {args.output}")
     return 0
 
@@ -58,36 +114,48 @@ def cmd_extract(args):
 
 def cmd_train(args):
     from .training import train_torch_probe, LinearProbe
-    data = np.load(args.features)
-    features = data["features"]
-    indices = data["indices"]
     from .data import load_manifest
     records = load_manifest(args.manifest)
-    valid_records = [records[i] for i in indices]
+    features, valid_records = load_manifest_features(records, args.features, args.embeddings, split=args.split)
 
     if args.dual_head:
         labels_black = np.array([1 if r.get("label_black") == "yes" else 0 for r in valid_records])
         labels_white = np.array([1 if r.get("label_white") == "yes" else 0 for r in valid_records])
-        probe = train_torch_probe(features, [labels_black, labels_white], in_dim=features.shape[1])
+        probe = train_torch_probe(features, [labels_black, labels_white], in_dim=features.shape[1], balanced=args.balanced)
     else:
         labels = np.array([1 if r.get("label") == "yes" else 0 for r in valid_records])
-        probe = train_torch_probe(features, labels, in_dim=features.shape[1])
+        probe = train_torch_probe(features, labels, in_dim=features.shape[1], balanced=args.balanced)
 
-    probe.save(args.output)
+    metadata = {}
+    if args.embeddings:
+        cache = np.load(args.embeddings, allow_pickle=True)
+        cached_size = str(cache["image_size"].item()) if "image_size" in cache.files else None
+        declared_size = canonical_image_size(args.image_size) if args.image_size else None
+        if cached_size and declared_size and cached_size != declared_size:
+            raise ValueError(f"declared image size {declared_size} does not match embedding cache {cached_size}")
+        if not cached_size and not declared_size:
+            raise ValueError("legacy embedding caches require --image-size provenance")
+        metadata["image_size"] = cached_size or declared_size
+    elif args.image_size:
+        metadata["image_size"] = canonical_image_size(args.image_size)
+    else:
+        raise ValueError("training requires --image-size provenance")
+
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+    probe.save(args.output, metadata=metadata)
     print(f"Trained {'dual-head' if args.dual_head else 'single-head'} probe, saved to {args.output}")
     return 0
 
 
 def cmd_evaluate(args):
-    from .training import LinearProbe, evaluate_proba
+    from .training import LinearProbe, evaluate_proba, select_f1_threshold, threshold_metrics
     from .data import load_manifest
 
     probe = LinearProbe.load(args.model)
-    data = np.load(args.features)
-    features = data["features"]
-    indices = data["indices"]
+    if args.embeddings:
+        validate_embedding_provenance(probe, args.embeddings, args.image_size)
     records = load_manifest(args.manifest)
-    valid_records = [records[i] for i in indices]
+    features, valid_records = load_manifest_features(records, args.features, args.embeddings, split=args.split)
 
     import torch
     x = torch.from_numpy(features).float()
@@ -101,8 +169,18 @@ def cmd_evaluate(args):
         y_proba = torch.sigmoid(logits_list[0]).numpy()
         y_true = np.array([1 if r.get("label") == "yes" else 0 for r in valid_records])
         result = evaluate_proba(y_true, y_proba)
+        operating_point = (
+            threshold_metrics(y_true, y_proba, args.threshold)
+            if args.threshold is not None
+            else select_f1_threshold(y_true, y_proba)
+        )
         _plot_pr({"single": result}, output_dir)
         print(f"Single-head AP: {result['ap']:.4f}")
+        print(
+            f"Operating point: threshold={operating_point['threshold']:.6f}, "
+            f"precision={operating_point['precision']:.4f}, "
+            f"recall={operating_point['recall']:.4f}, f1={operating_point['f1']:.4f}"
+        )
     else:
         results = {}
         for i, name in enumerate(["black", "white"]):
@@ -113,6 +191,8 @@ def cmd_evaluate(args):
         _plot_pr(results, output_dir)
 
     summary = {k: {"ap": v["ap"]} for k, v in (results if len(logits_list) > 1 else {"single": result}).items()}
+    if len(logits_list) == 1:
+        summary["single"]["operating_point"] = operating_point
     with open(output_dir / "evaluation_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     return 0
@@ -174,6 +254,10 @@ def cmd_sweep(args):
         print(f"  {res}: AP={ap:.4f}")
     best = max(results, key=results.get)
     print(f"\nBest resolution: {best} (AP={results[best]:.4f})")
+    if args.output:
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps({"best_resolution": best, "ap": results}, indent=2) + "\n")
     return 0
 
 
@@ -185,6 +269,10 @@ def cmd_export(args):
     backbone = AutoModel.from_pretrained(args.backbone)
     probe = LinearProbe.load(args.classifier)
     image_size = parse_image_size(args.image_size)
+    expected_size = probe.metadata.get("image_size")
+    requested_size = canonical_image_size(image_size)
+    if expected_size and expected_size != requested_size:
+        raise ValueError(f"classifier was trained at {expected_size}, cannot export at {requested_size}")
 
     onnx_path = export_onnx(backbone, probe, image_size, args.output)
     print(f"Exported ONNX to {onnx_path}")
@@ -268,34 +356,115 @@ def cmd_embed(args):
     # Save features + frame paths
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(output, features=features, paths=np.array(all_frames, dtype=object))
+    np.savez(
+        output,
+        features=features,
+        paths=np.array(all_frames, dtype=object),
+        image_size=np.array(canonical_image_size(image_size)),
+    )
     print(f"Saved to {output}")
     return 0
 
 
 def cmd_sample(args):
     """Strategic sample from cached embeddings to minimize LLM labeling cost."""
-    from .sampling import kmeans_pp_sample, cluster_sample
+    from .sampling import active_sample, kmeans_pp_sample, cluster_sample
 
     data = np.load(args.embeddings, allow_pickle=True)
     features = data["features"]
     paths = data["paths"]
+    acquisitions = None
+    probs = None
 
     if args.method == "diversity":
         indices = kmeans_pp_sample(features, args.count, seed=args.seed)
+        acquisitions = ["diversity"] * len(indices)
     elif args.method == "cluster":
         indices = cluster_sample(features, args.clusters, per_cluster=args.per_cluster, seed=args.seed)
+        acquisitions = ["cluster"] * len(indices)
+    elif args.method == "active":
+        if not args.scores:
+            raise ValueError("--scores is required for active sampling")
+        score_data = np.load(args.scores, allow_pickle=True)
+        probs = score_data["probs"]
+        score_paths = [str(path) for path in score_data["paths"]]
+        embedding_paths = [str(path) for path in paths]
+        if score_paths != embedding_paths:
+            raise ValueError("score paths do not exactly match the embedding cache paths")
+        excluded = set()
+        if args.exclude_labels:
+            with open(args.exclude_labels, encoding="utf-8") as f:
+                labeled_paths = {json.loads(line)["image"] for line in f if line.strip()}
+            excluded = {i for i, path in enumerate(paths) if str(path) in labeled_paths}
+        indices, acquisitions = active_sample(
+            features,
+            probs,
+            args.count,
+            seed=args.seed,
+            excluded_indices=excluded,
+            return_acquisition=True,
+        )
     else:
         raise ValueError(f"unknown method: {args.method}")
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with open(output, "w", encoding="utf-8") as f:
-        for idx in indices:
+        for position, idx in enumerate(indices):
             record = {"image": str(paths[idx]), "feature_index": int(idx)}
+            if acquisitions is not None:
+                record["acquisition"] = acquisitions[position]
+            if probs is not None:
+                record["score"] = float(probs[idx])
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     print(f"Sampled {len(indices)} frames from {len(features)} total -> {output}")
+    return 0
+
+
+def cmd_score(args):
+    """Score cached embeddings with a trained probe."""
+    from .sampling import score_with_classifier
+    from .training import LinearProbe
+
+    data = np.load(args.embeddings, allow_pickle=True)
+    probe = LinearProbe.load(args.classifier)
+    validate_embedding_provenance(probe, args.embeddings, args.image_size)
+    probs = score_with_classifier(data["features"], probe, batch_size=args.batch_size)
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(output, probs=probs, paths=data["paths"])
+    print(f"Scored {len(probs)} embeddings -> {output}")
+    return 0
+
+
+def cmd_merge_audits(args):
+    """Merge visual-audit files into a deduplicated training manifest."""
+    from .data import (
+        load_manifest,
+        merge_audit_manifests,
+        save_manifest,
+        validate_audit_coverage,
+        validate_image_coverage,
+    )
+
+    if args.expected:
+        validate_audit_coverage(args.inputs, args.expected)
+    paths = ([args.base] if args.base else []) + args.inputs
+    metadata_records = [record for path in args.metadata for record in load_manifest(path)]
+    expected_records = [record for path in args.expected for record in load_manifest(path)]
+    validate_image_coverage(metadata_records, expected_records)
+    if any(not record.get("acquisition") for record in metadata_records):
+        raise ValueError("every metadata record must contain an acquisition stratum")
+    metadata_by_image = {record["image"]: record for record in metadata_records}
+    records = merge_audit_manifests(
+        paths,
+        allow_uncertain=args.allow_uncertain,
+        metadata_by_image=metadata_by_image,
+    )
+    save_manifest(records, args.output)
+    labels = {label: sum(record["label"] == label for record in records) for label in ("yes", "no", "uncertain")}
+    print(f"Merged {len(records)} audited images -> {args.output} ({labels})")
     return 0
 
 
@@ -304,14 +473,15 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_label = sub.add_parser("label", help="Label a subset of images using LM Studio")
-    p_label.add_argument("--data-dir", default=None)
+    p_label_source = p_label.add_mutually_exclusive_group(required=True)
+    p_label_source.add_argument("--data-dir")
+    p_label_source.add_argument("--sample-file", help="Pre-selected sample JSONL (from 'sample' command)")
     p_label.add_argument("--query", required=True)
     p_label.add_argument("--count", type=int, default=100)
     p_label.add_argument("--output", default=None)
     p_label.add_argument("--base-url", default="http://localhost:1234/v1")
     p_label.add_argument("--model", default="qwen/qwen3.5-35b-a3b")
     p_label.add_argument("--seed", type=int, default=42)
-    p_label.add_argument("--sample-file", default=None, help="Pre-selected sample JSONL (from 'sample' command)")
     p_label.set_defaults(func=cmd_label)
 
     p_cs = sub.add_parser("contact-sheet", help="Generate contact sheets for label auditing")
@@ -319,6 +489,8 @@ def main():
     p_cs.add_argument("--output", required=True)
     p_cs.add_argument("--cols", type=int, default=8)
     p_cs.add_argument("--rows", type=int, default=6)
+    p_cs.add_argument("--blind", action="store_true", help="Hide proposed labels to prevent audit anchoring")
+    p_cs.add_argument("--expected", default=None, help="Candidate manifest requiring exact image coverage")
     p_cs.set_defaults(func=cmd_contact_sheet)
 
     p_ext = sub.add_parser("extract", help="Extract DINOv3 CLS tokens")
@@ -330,17 +502,27 @@ def main():
     p_ext.set_defaults(func=cmd_extract)
 
     p_tr = sub.add_parser("train", help="Train linear probe")
-    p_tr.add_argument("--features", required=True)
+    p_tr_source = p_tr.add_mutually_exclusive_group(required=True)
+    p_tr_source.add_argument("--features")
+    p_tr_source.add_argument("--embeddings", help="Universe embedding NPZ; rows are matched by image path")
     p_tr.add_argument("--manifest", required=True)
     p_tr.add_argument("--output", required=True)
+    p_tr.add_argument("--image-size", default=None, help="Training feature provenance, e.g. 224x126")
+    p_tr.add_argument("--split", default=None, help="Only train records with this split value")
     p_tr.add_argument("--dual-head", action="store_true")
+    p_tr.add_argument("--balanced", action="store_true", help="Balance BCE loss for rare positive labels")
     p_tr.set_defaults(func=cmd_train)
 
     p_ev = sub.add_parser("evaluate", help="Evaluate and draw PR curves")
     p_ev.add_argument("--model", required=True)
-    p_ev.add_argument("--features", required=True)
+    p_ev_source = p_ev.add_mutually_exclusive_group(required=True)
+    p_ev_source.add_argument("--features")
+    p_ev_source.add_argument("--embeddings", help="Universe embedding NPZ; rows are matched by image path")
     p_ev.add_argument("--manifest", required=True)
+    p_ev.add_argument("--split", default=None, help="Only evaluate records with this split value")
     p_ev.add_argument("--output", default="models/evaluation")
+    p_ev.add_argument("--image-size", default=None, help="Legacy embedding cache provenance")
+    p_ev.add_argument("--threshold", type=float, default=None, help="Evaluate a fixed threshold instead of selecting max-F1")
     p_ev.set_defaults(func=cmd_evaluate)
 
     p_sw = sub.add_parser("sweep", help="Resolution sweep")
@@ -348,6 +530,7 @@ def main():
     p_sw.add_argument("--model", required=True)
     p_sw.add_argument("--resolutions", default="224x126,384x210,480x270")
     p_sw.add_argument("--device", default="mps")
+    p_sw.add_argument("--output", default=None, help="Write machine-readable sweep result JSON")
     p_sw.set_defaults(func=cmd_sweep)
 
     p_ex = sub.add_parser("export", help="Export combined ONNX + deployment prompt")
@@ -381,7 +564,7 @@ def main():
     p_emb = sub.add_parser("embed", help="Extract DINOv3 features for all images in a directory")
     p_emb.add_argument("--data-dir", required=True)
     p_emb.add_argument("--model", required=True)
-    p_emb.add_argument("--image-size", default=None, help="e.g. 224 or 224x126")
+    p_emb.add_argument("--image-size", required=True, help="e.g. 224 or 224x126")
     p_emb.add_argument("--device", default="mps")
     p_emb.add_argument("--batch-size", type=int, default=32)
     p_emb.add_argument("--output", required=True)
@@ -390,12 +573,31 @@ def main():
     p_smp = sub.add_parser("sample", help="Strategic sample from cached embeddings")
     p_smp.add_argument("--embeddings", required=True)
     p_smp.add_argument("--count", type=int, default=100)
-    p_smp.add_argument("--method", choices=["diversity", "cluster"], default="diversity")
+    p_smp.add_argument("--method", choices=["diversity", "cluster", "active"], default="diversity")
     p_smp.add_argument("--clusters", type=int, default=20)
     p_smp.add_argument("--per-cluster", type=int, default=5)
     p_smp.add_argument("--seed", type=int, default=42)
+    p_smp.add_argument("--scores", default=None, help="Score NPZ from the score command (active sampling)")
+    p_smp.add_argument("--exclude-labels", default=None, help="Existing label JSONL to exclude (active sampling)")
     p_smp.add_argument("--output", required=True)
     p_smp.set_defaults(func=cmd_sample)
+
+    p_score = sub.add_parser("score", help="Score cached embeddings with a trained probe")
+    p_score.add_argument("--embeddings", required=True)
+    p_score.add_argument("--classifier", required=True)
+    p_score.add_argument("--batch-size", type=int, default=1024)
+    p_score.add_argument("--image-size", default=None, help="Legacy embedding cache provenance")
+    p_score.add_argument("--output", required=True)
+    p_score.set_defaults(func=cmd_score)
+
+    p_merge = sub.add_parser("merge-audits", help="Merge visual-audit JSONL files into a training manifest")
+    p_merge.add_argument("--base", default=None, help="Previously audited manifest to retain")
+    p_merge.add_argument("--inputs", nargs="+", required=True)
+    p_merge.add_argument("--expected", nargs="+", required=True, help="Contact-sheet sidecars requiring exact ID/path coverage")
+    p_merge.add_argument("--metadata", nargs="+", required=True, help="Candidate manifests supplying acquisition metadata")
+    p_merge.add_argument("--output", required=True)
+    p_merge.add_argument("--allow-uncertain", action="store_true")
+    p_merge.set_defaults(func=cmd_merge_audits)
 
     args = parser.parse_args()
     return args.func(args)

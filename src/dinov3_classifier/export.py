@@ -106,9 +106,9 @@ def export_deploy_prompt(
 
 ## Threshold
 
-- Confidence threshold: {threshold:.3f}
+- Confidence threshold: {threshold:.9g}
 - Predictions above this threshold are considered positive.
-- For binary single-head: prediction = 1 (positive) if sigmoid(logit) > {threshold:.3f}
+- For binary single-head: prediction = 1 (positive) if sigmoid(logit) >= {threshold:.9g}
 
 ## Usage
 
@@ -129,7 +129,7 @@ img = Image.open("input.jpg").convert("RGB")
 inputs = processor(images=img, return_tensors="np")
 logits = session.run(None, {{"pixel_values": inputs["pixel_values"]}})[0]
 probabilities = 1 / (1 + np.exp(-logits))  # sigmoid
-prediction = probabilities > {threshold:.3f}
+prediction = probabilities >= {threshold:.9g}
 ```
 
 ## Important

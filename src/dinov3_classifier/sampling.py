@@ -39,6 +39,7 @@ def kmeans_pp_sample(
         diff = features - features[selected[-1]]
         dist_sq = np.sum(diff * diff, axis=1)
         min_dist_sq = np.minimum(min_dist_sq, dist_sq)
+        min_dist_sq[selected] = -np.inf
 
         # Pick the farthest point (deterministic) or sample proportional to dist_sq
         # Using farthest-first for better coverage
@@ -129,41 +130,64 @@ def active_sample(
     uncertainty_threshold: float = 0.5,
     uncertainty_band: float = 0.2,
     seed: int = 42,
-) -> np.ndarray:
+    excluded_indices: set[int] | None = None,
+    return_acquisition: bool = False,
+) -> np.ndarray | tuple[np.ndarray, list[str]]:
     """Active learning sampling: prioritize uncertain + diverse samples.
 
     Selects frames where the classifier is least confident (prob near threshold)
     plus some high-confidence positives and negatives for balance.
     """
     n = len(features)
-    rng = random.Random(seed)
+    if len(probs) != n:
+        raise ValueError("probabilities and features must have the same number of rows")
+    excluded_indices = excluded_indices or set()
+    available = np.array([i for i in range(n) if i not in excluded_indices])
+    if len(available) < n_samples * 2:
+        raise ValueError("active sampling requires at least twice as many available rows as requested samples")
 
-    # Uncertain samples (prob near 0.5)
-    uncertainty = np.abs(probs - uncertainty_threshold)
-    uncertain_mask = uncertainty < uncertainty_band
-    uncertain_indices = np.where(uncertain_mask)[0]
-    rng.shuffle(list(uncertain_indices))
+    # Build score-ranked pools, then diversify within each pool. Restricting the
+    # pools keeps the batch informative while avoiding runs of adjacent frames.
+    n_positive = (n_samples * 2) // 5
+    n_negative = n_samples // 5
+    n_uncertain = n_samples - n_positive - n_negative
+    positive_pool_size = min(len(available), max(n_positive * 5, n_positive))
+    negative_pool_size = min(len(available), max(n_negative * 5, n_negative))
+    boundary_pool_size = min(len(available), max(n_uncertain * 5, n_uncertain))
+    positive_pool = available[np.argsort(probs[available])[::-1][:positive_pool_size]]
+    negative_pool = available[np.argsort(probs[available])[:negative_pool_size]]
 
-    # High confidence positives and negatives
-    pos_indices = np.where(probs > 0.9)[0]
-    neg_indices = np.where(probs < 0.1)[0]
-    pos_list = pos_indices.tolist()
-    neg_list = neg_indices.tolist()
-    rng.shuffle(pos_list)
-    rng.shuffle(neg_list)
+    def diverse(pool: np.ndarray, count: int, offset: int) -> np.ndarray:
+        if len(pool) <= count:
+            return pool
+        local = kmeans_pp_sample(features[pool], count, seed=seed + offset)
+        return pool[local]
 
-    # Allocate: 50% uncertain, 25% positive, 25% negative
-    n_uncertain = min(n_samples // 2, len(uncertain_indices))
-    n_pos = min(n_samples // 4, len(pos_list))
-    n_neg = n_samples - n_uncertain - n_pos
-    n_neg = min(n_neg, len(neg_list))
+    selected = diverse(positive_pool, n_positive, 0).tolist()
+    acquisition = ["top_positive"] * len(selected)
+    selected_set = set(selected)
+    remaining_available = np.array([i for i in available if i not in selected_set])
+    uncertainty = np.abs(probs[remaining_available] - uncertainty_threshold)
+    uncertain_pool = remaining_available[np.argsort(uncertainty)[:boundary_pool_size]]
+    if uncertainty_band is not None:
+        in_band = uncertain_pool[np.abs(probs[uncertain_pool] - uncertainty_threshold) < uncertainty_band]
+        if len(in_band) >= n_uncertain:
+            uncertain_pool = in_band
+    uncertain_selected = diverse(uncertain_pool, n_uncertain, 1).tolist()
+    selected.extend(uncertain_selected)
+    acquisition.extend(["boundary"] * len(uncertain_selected))
+    remaining_negative = np.array([i for i in negative_pool if i not in set(selected)])
+    negative_selected = diverse(remaining_negative, n_negative, 2).tolist()
+    selected.extend(negative_selected)
+    acquisition.extend(["low_negative"] * len(negative_selected))
 
-    selected = list(uncertain_indices[:n_uncertain]) + pos_list[:n_pos] + neg_list[:n_neg]
-
-    # Fill remaining with random
     remaining = n_samples - len(selected)
     if remaining > 0:
-        all_remaining = np.setdiff1d(np.arange(n), selected)
-        selected.extend(rng.sample(list(all_remaining), min(remaining, len(all_remaining))))
+        rng = random.Random(seed)
+        all_remaining = [i for i in available if i not in set(selected)]
+        random_selected = rng.sample(all_remaining, min(remaining, len(all_remaining)))
+        selected.extend(random_selected)
+        acquisition.extend(["random_fill"] * len(random_selected))
 
-    return np.array(selected[:n_samples])
+    indices = np.array(selected[:n_samples])
+    return (indices, acquisition[:n_samples]) if return_acquisition else indices

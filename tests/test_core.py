@@ -21,6 +21,25 @@ def test_parse_image_size_uppercase():
     assert parse_image_size("640X360") == (360, 640)
 
 
+def test_canonical_image_size():
+    from dinov3_classifier.cli import canonical_image_size
+
+    assert canonical_image_size("224x126") == "224x126"
+    assert canonical_image_size(224) == "224x224"
+
+
+def test_embedding_provenance_rejects_mismatch(tmp_path):
+    from dinov3_classifier.cli import validate_embedding_provenance
+    from dinov3_classifier.training import LinearProbe
+
+    cache = tmp_path / "cache.npz"
+    np.savez(cache, features=np.zeros((1, 4)), paths=np.array(["a.jpg"]), image_size=np.array("224x126"))
+    probe = LinearProbe(in_dim=4)
+    probe.metadata = {"image_size": "384x210"}
+    with pytest.raises(ValueError, match="provenance mismatch"):
+        validate_embedding_provenance(probe, str(cache))
+
+
 def test_linear_probe_creation():
     from dinov3_classifier.training import LinearProbe
     probe = LinearProbe(in_dim=384, num_heads=1)
@@ -38,10 +57,11 @@ def test_linear_probe_save_load(tmp_path):
     from dinov3_classifier.training import LinearProbe
     probe = LinearProbe(in_dim=384, num_heads=1)
     path = tmp_path / "probe.pt"
-    probe.save(str(path))
+    probe.save(str(path), metadata={"image_size": "224x126"})
     loaded = LinearProbe.load(str(path))
     assert loaded.heads[0].in_features == 384
     assert len(loaded.heads) == 1
+    assert loaded.metadata == {"image_size": "224x126"}
 
 
 def test_evaluate_proba():
@@ -53,6 +73,21 @@ def test_evaluate_proba():
     assert "precision" in result
     assert "recall" in result
     assert result["ap"] > 0.9
+
+
+def test_select_f1_threshold():
+    from dinov3_classifier.training import select_f1_threshold
+
+    result = select_f1_threshold(np.array([0, 0, 1, 1]), np.array([0.1, 0.2, 0.8, 0.9]))
+    assert result["f1"] == 1.0
+    assert 0.2 < result["threshold"] <= 0.8
+
+
+def test_select_f1_threshold_rejects_single_class():
+    from dinov3_classifier.training import select_f1_threshold
+
+    with pytest.raises(ValueError, match="both positive and negative"):
+        select_f1_threshold(np.array([0, 0]), np.array([0.1, 0.2]))
 
 
 def test_label_to_binary():
@@ -80,6 +115,21 @@ def test_split_by_strata():
     assert train_dates.isdisjoint(val_dates)
 
 
+def test_split_by_strata_rejects_one_stratum():
+    from dinov3_classifier.data import split_by_strata
+
+    with pytest.raises(ValueError, match="at least two"):
+        split_by_strata([{"image": "a.jpg", "date": "20260724", "label": "yes"}])
+
+
+def test_infer_iso_date():
+    from dinov3_classifier.data import infer_strata_value
+
+    assert infer_strata_value({"captured_at": "2026-07-24T08:00:00Z"}, "date") == "20260724"
+    assert infer_strata_value({"image": "/frames/2026-07-25/a.jpg"}, "date") == "20260725"
+    assert infer_strata_value({"date": "2026-07-26T08:00:00Z"}, "date") == "20260726"
+
+
 def test_contact_sheet(tmp_path):
     from PIL import Image
     from dinov3_classifier.contact_sheet import make_contact_sheet
@@ -97,3 +147,150 @@ def test_contact_sheet(tmp_path):
     pages = make_contact_sheet(labels, output_dir, grid_cols=3, grid_rows=1)
     assert len(pages) >= 1
     assert pages[0].exists()
+    assert pages[0].with_suffix(".jsonl").exists()
+
+
+def test_blind_contact_sheet_hides_proposed_label(tmp_path):
+    import json
+    from PIL import Image
+    from dinov3_classifier.contact_sheet import make_contact_sheet
+
+    image = tmp_path / "image.jpg"
+    Image.new("RGB", (32, 32)).save(image)
+    page = make_contact_sheet([{"image": str(image), "label": "yes"}], tmp_path / "sheet", blind=True)[0]
+    sidecar = json.loads(page.with_suffix(".jsonl").read_text())
+    assert sidecar["label"] == "?"
+
+
+def test_balanced_probe_requires_both_classes():
+    from dinov3_classifier.training import train_torch_probe
+
+    with pytest.raises(ValueError, match="both positive and negative"):
+        train_torch_probe(np.zeros((3, 4), dtype=np.float32), np.ones(3), in_dim=4, balanced=True)
+
+
+def test_active_sample_excludes_labeled():
+    from dinov3_classifier.sampling import active_sample
+
+    rng = np.random.RandomState(0)
+    features = rng.randn(30, 4).astype(np.float32)
+    probs = np.linspace(0, 1, 30)
+    selected = active_sample(features, probs, 10, excluded_indices={0, 1, 28, 29})
+    assert len(selected) == 10
+    assert not set(selected) & {0, 1, 28, 29}
+
+
+def test_active_sample_reports_acquisition_strata():
+    from dinov3_classifier.sampling import active_sample
+
+    rng = np.random.RandomState(1)
+    selected, acquisition = active_sample(
+        rng.randn(100, 4).astype(np.float32), np.linspace(0, 1, 100), 20, return_acquisition=True
+    )
+    assert len(selected) == len(acquisition) == 20
+    assert set(acquisition) == {"top_positive", "boundary", "low_negative"}
+    assert {name: acquisition.count(name) for name in set(acquisition)} == {
+        "top_positive": 8,
+        "boundary": 8,
+        "low_negative": 4,
+    }
+
+
+def test_active_sample_rejects_nearly_exhausted_universe():
+    from dinov3_classifier.sampling import active_sample
+
+    with pytest.raises(ValueError, match="at least twice"):
+        active_sample(np.zeros((30, 4)), np.linspace(0, 1, 30), 20)
+
+
+def test_diversity_sample_has_unique_indices_for_identical_features():
+    from dinov3_classifier.sampling import kmeans_pp_sample
+
+    selected = kmeans_pp_sample(np.zeros((10, 4)), 5)
+    assert len(set(selected)) == 5
+
+
+def test_load_manifest_features_from_universe(tmp_path):
+    from dinov3_classifier.cli import load_manifest_features
+
+    path = tmp_path / "embeddings.npz"
+    np.savez(path, features=np.arange(12).reshape(3, 4), paths=np.array(["a.jpg", "b.jpg", "c.jpg"]))
+    features, records = load_manifest_features(
+        [{"image": "c.jpg"}, {"image": "a.jpg"}], None, str(path)
+    )
+    assert [record["image"] for record in records] == ["c.jpg", "a.jpg"]
+    assert features.tolist() == [[8, 9, 10, 11], [0, 1, 2, 3]]
+
+
+def test_load_manifest_features_rejects_missing_path(tmp_path):
+    from dinov3_classifier.cli import load_manifest_features
+
+    path = tmp_path / "embeddings.npz"
+    np.savez(path, features=np.zeros((1, 4)), paths=np.array(["a.jpg"]))
+    with pytest.raises(ValueError, match="missing from the embedding cache"):
+        load_manifest_features([{"image": "missing.jpg"}], None, str(path))
+
+
+def test_load_extracted_features_filters_after_alignment(tmp_path):
+    from dinov3_classifier.cli import load_manifest_features
+
+    path = tmp_path / "features.npz"
+    np.savez(path, features=np.array([[8], [2]]), indices=np.array([2, 0]))
+    records = [
+        {"image": "a.jpg", "split": "train"},
+        {"image": "b.jpg", "split": "validation"},
+        {"image": "c.jpg", "split": "validation"},
+    ]
+    features, matched = load_manifest_features(records, str(path), None, split="validation")
+    assert features.tolist() == [[8]]
+    assert [record["image"] for record in matched] == ["c.jpg"]
+
+
+def test_merge_audits_overrides_and_infers_date(tmp_path):
+    import json
+    from dinov3_classifier.data import merge_audit_manifests
+
+    first = tmp_path / "first.jsonl"
+    second = tmp_path / "second.jsonl"
+    image = "/frames/20260724/frame.jpg"
+    first.write_text(json.dumps({"image": image, "label": "no"}) + "\n")
+    second.write_text(json.dumps({"image": image, "label": "yes", "audit_id": "A1"}) + "\n")
+    records = merge_audit_manifests([first, second])
+    assert records == [{"image": image, "label": "yes", "audit_id": "A1", "date": "20260724"}]
+
+
+def test_merge_audits_preserves_candidate_metadata(tmp_path):
+    import json
+    from dinov3_classifier.data import merge_audit_manifests
+
+    audit = tmp_path / "audit.jsonl"
+    audit.write_text(json.dumps({"audit_id": "A1", "image": "a.jpg", "label": "yes"}) + "\n")
+    metadata = {"a.jpg": {"image": "a.jpg", "acquisition": "low_negative", "score": 0.01}}
+    records = merge_audit_manifests([audit], metadata_by_image=metadata)
+    assert records[0]["acquisition"] == "low_negative"
+    assert records[0]["score"] == 0.01
+
+
+def test_merge_audits_rejects_uncertain(tmp_path):
+    import json
+    from dinov3_classifier.data import merge_audit_manifests
+
+    audit = tmp_path / "audit.jsonl"
+    audit.write_text(json.dumps({"image": "a.jpg", "label": "uncertain"}) + "\n")
+    with pytest.raises(ValueError, match="unresolved uncertain"):
+        merge_audit_manifests([audit])
+
+
+def test_validate_audit_coverage_rejects_missing_id(tmp_path):
+    import json
+    from dinov3_classifier.data import validate_audit_coverage
+
+    expected = tmp_path / "expected.jsonl"
+    audit = tmp_path / "audit.jsonl"
+    expected.write_text(
+        json.dumps({"audit_id": "A1", "image": "a.jpg"}) + "\n" +
+        json.dumps({"audit_id": "A2", "image": "b.jpg"}) + "\n"
+    )
+    audit.write_text(json.dumps({"audit_id": "A1", "image": "a.jpg", "label": "yes"}) + "\n")
+    with pytest.raises(ValueError, match="missing=.*A2"):
+        validate_audit_coverage([audit], [expected])
