@@ -10,10 +10,13 @@
 - Round 1 strong visual audit: 180 positive, 12 negative from 192 active candidates.
 - Round 2 strong visual audit: 154 positive, 38 negative from 192 candidates; one uncertain image was resolved by independent second review.
 - Produced an independent pre-confirmation dataset of 679 images: 340 positive, 339 negative.
-- Date-isolated validation: AP 0.9967. Validation-only maximum-F1 threshold: 0.888214.
-- Frozen external 444 evaluation: AP 0.9920, precision 1.0000, recall 0.9500, F1 0.9744 at the untouched validation threshold.
+- Pre-confirmation date-isolated validation: AP 0.9967. Validation-only maximum-F1 threshold: 0.888214.
+- Pre-confirmation frozen external 444 evaluation: AP 0.9920, precision 1.0000, recall 0.9500, F1 0.9744 at the untouched validation threshold.
 - Round 3 convergence audit: top-positive 40/64 positive, boundary 2/64 positive, low-negative 0/32 positive.
 - Merged the confirmation round through the new coverage-checked CLI: 839 images, 382 positive / 457 negative.
+- Final date split: 655 train / 184 validation. Validation AP 0.9767; validation-only threshold 0.4466304779; precision 0.9143; recall 0.9697.
+- Frozen external 444 evaluation after Round 3: AP 0.9970; precision 1.0000; recall 0.9700; F1 0.9848 at the untouched validation threshold.
+- Exported the final combined backbone/probe ONNX and verified ONNX Runtime probabilities on audited validation images: open 0.9870, closed 0.0133.
 - Added `python -m dinov3_classifier` support.
 - Added blind contact sheets, stable audit IDs and sidecars, audit coverage validation, audit merging, cached-embedding training, balanced loss, full-universe scoring, acquisition-stratified active sampling, split filtering, and validation-only threshold derivation.
 - Expanded tests from 10 to 29 unit/workflow tests.
@@ -66,7 +69,7 @@
 - No end-to-end fixture test that runs a miniature embed-to-export pipeline with a real backbone; current tests cover workflow data contracts without downloading model weights.
 - Resolution sweep and frame extraction exist but have not been rerun end-to-end in this public repository.
 - ONNX export still emits a PyTorch dynamo `dynamic_axes` deprecation warning.
-- The 839-image manifest still needs final split training and frozen-reference evaluation after the toolchain commit.
+- The final ONNX has not yet replaced the private production garage classifier; production rollout remains a separate change.
 
 ## Pitfalls
 
