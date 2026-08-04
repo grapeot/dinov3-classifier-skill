@@ -188,9 +188,11 @@ The garage-door validation run used 121,467 unlabeled frames and never used the 
 - balanced seed probe, round 1: 180 new positives among 192 audited candidates;
 - round 2: 154 positives and 38 negatives among 192 candidates;
 - pre-confirmation dataset: 679 images, 340 positive / 339 negative;
-- date-isolated validation: AP 0.9967; validation-only threshold 0.888214;
-- frozen external 444 test: AP 0.9920, precision 1.0000, recall 0.9500 at that untouched threshold;
 - confirmation round: `top_positive` 40/64 positive, `boundary` 2/64 positive, `low_negative` 0/32 positive.
+- final independent dataset: 839 images, 382 positive / 457 negative;
+- final date-isolated train/validation: 655/184 images, validation AP 0.9767, validation-only threshold 0.4466304779;
+- frozen external 444 test: AP 0.9970, precision 1.0000, recall 0.9700 at that untouched threshold;
+- final combined backbone/probe ONNX loaded in ONNX Runtime and produced 0.9870 for an audited open frame and 0.0133 for an audited closed frame.
 
 The decisive change was not another local-LM labeling pass. It was strong blind visual audit plus a class-balanced seed probe and acquisition-stratified active sampling.
 
@@ -251,7 +253,7 @@ dinov3-classifier evaluate \
   --embeddings ./data/all_embeddings.npz \
   --image-size 224x126 \
   --manifest ./data/sealed_external_reference.jsonl \
-  --threshold 0.888214 \
+  --threshold 0.4466304779 \
   --output ./models/external_evaluation/
 ```
 
@@ -265,7 +267,7 @@ dinov3-classifier export \
   --classifier ./models/classifier_validation.pt \
   --image-size 224x126 \
   --output ./models/deployable.onnx \
-  --threshold 0.888214 \
+  --threshold 0.4466304779 \
   --export-prompt
 ```
 
