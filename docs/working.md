@@ -1,37 +1,84 @@
-# Working — DINOv3 Classifier Skill
+# Working - DINOv3 Classifier Skill
 
 ## Changelog
 
-### 2026-08-04
+### 2026-08-04 - Audited mining loop reproduced from unlabeled data
 
-- Scaffolded project: `docs/`, `src/dinov3_classifier/`, `scripts/`, `tests/`, `skills/`
-- Wrote README, AGENTS.md, pyproject.toml, .gitignore, .env.example
-- Wrote skill.md (4 phases: setup, mining, training, deployment)
-- Wrote prd.md, rfc.md, test.md
-- Implemented all src modules: feature_extraction, training, labeling, contact_sheet, data, export, sampling, frame_extraction
-- Implemented CLI with subcommands: label, contact-sheet, extract, train, evaluate, sweep, export, download, split, embed, sample, extract-frames
-- 10 unit tests passing
-- Created GitHub repo (grapeot/dinov3-classifier-skill), pushed to master
-- Branch protection enabled (enforce_admins, linear history, no force push, no delete)
-- Copied source MP4 data to data/raw/ (gitignored, 30GB)
-- Downloaded DINOv3 ViT-S/16 weights (86MB)
-- Full embedding extraction: 121,467 frames at 224x126, ~4 min on MPS, 2ms/frame
-- Diversity sampling: 200 representative frames from 121K
-- LM Studio labeling round 1: 100 frames, 7 yes / 93 no
-- LM Studio labeling round 2: 200 frames via active learning, 16 yes / 182 no (resume support added)
-- Contact sheet audit via vision agent: 23 false positives identified and corrected
-- LLM label quality is poor for this task — only 6 true positives after correction (from 29 LLM-labeled)
-- Trained on audited 444 ground-truth manifest: AP=0.9996
-- ONNX export: merged backbone+probe, loads in onnxruntime, correct predictions
-- Deploy prompt generated with full usage instructions
+- Sealed the legacy 444-image ground-truth manifest until final external evaluation.
+- Re-audited all 295 seed labels with GPT-5.6 SOL-class vision: 6 positive, 289 negative.
+- Added class-balanced probe training and scored all 121,467 cached embeddings.
+- Round 1 strong visual audit: 180 positive, 12 negative from 192 active candidates.
+- Round 2 strong visual audit: 154 positive, 38 negative from 192 candidates; one uncertain image was resolved by independent second review.
+- Produced an independent pre-confirmation dataset of 679 images: 340 positive, 339 negative.
+- Date-isolated validation: AP 0.9967. Validation-only maximum-F1 threshold: 0.888214.
+- Frozen external 444 evaluation: AP 0.9920, precision 1.0000, recall 0.9500, F1 0.9744 at the untouched validation threshold.
+- Round 3 convergence audit: top-positive 40/64 positive, boundary 2/64 positive, low-negative 0/32 positive.
+- Merged the confirmation round through the new coverage-checked CLI: 839 images, 382 positive / 457 negative.
+- Added `python -m dinov3_classifier` support.
+- Added blind contact sheets, stable audit IDs and sidecars, audit coverage validation, audit merging, cached-embedding training, balanced loss, full-universe scoring, acquisition-stratified active sampling, split filtering, and validation-only threshold derivation.
+- Expanded tests from 10 to 29 unit/workflow tests.
+- Made data contracts fail closed: cache paths must match exactly, manifests cannot silently drop images, active score paths must align, audit coverage is mandatory, and date splits/threshold selection reject empty or single-class validation.
+- Added image-size provenance to embedding caches and probe checkpoints; ONNX export now rejects resolution mismatches, and sweep writes a machine-readable winner.
 
-## Lessons Learned
+### 2026-08-04 - Initial implementation
 
-- DINOv3 ViT-S/16 uses RoPE positional encoding, supports arbitrary input resolutions. Do not force square resize; preserve aspect ratio. 224x126 (16:9) outperforms 224x224.
-- Higher resolution does not always help. On small datasets (< 500 images), 384x384 and 512x512 underperform 224x126. Let a resolution sweep decide.
-- Dual-head (per-class) classifiers can expose class-specific weaknesses invisible to single-head binary.
-- DINOv3 feature extraction is fast (2ms/frame on MPS). Full 121K frame embedding takes 4 min. This makes embedding-based strategic sampling practical: cluster/sample from cached embeddings rather than random sampling, drastically reducing LLM labeling cost.
-- LM Studio reasoning models (qwen3.5-35b) output reasoning_content before content. Set max_tokens >= 512 and prompt for direct answer; if content is empty, extract from reasoning_content.
-- LLM labeling quality varies significantly by task. The garage door "is any door open?" question produced 23 false positives out of 29 yes-labels (79% false positive rate). Contact sheet audit is essential — do not trust LLM labels blindly.
-- Labeling CLI must write incrementally (flush after each image) to survive timeouts. Reasoning model LLM calls can take 10-30s each; 200 images = 30-100 min.
-- Active learning (uncertain + high-confidence positive sampling) after round 1 helps find more positive examples but cannot fix LLM's fundamental mislabeling tendency.
+- Scaffolded the public skill, CLI, package, tests, and documentation.
+- Embedded 121,467 garage frames at 224x126 in about four minutes on MPS.
+- Ran local LM Studio labeling and found 23 false positives among 29 proposed positives.
+- Exported a combined DINOv3 backbone and probe to ONNX and verified ONNX Runtime predictions.
+- The first validation incorrectly fell back to the pre-existing 444 labels for training. That result did not prove the mining loop and has now been superseded by the independent run above.
+
+## Validated Best Practices
+
+### Visual audit is a capability boundary
+
+- Local VLM output is a proposal, not a label. Repeating a model with a systematic visual error does not create convergence.
+- Final visual audit requires GPT-5.6 SOL or an equivalently strong vision model. Weaker or non-visual models may implement and orchestrate the workflow but must delegate label judgment.
+- Audit must be blind. Showing proposed labels or score colors anchors the reviewer to the model's errors.
+- Every contact-sheet cell needs a stable ID and sidecar path mapping. Ambiguous thumbnails must be checked in the original image; unresolved cases need independent second review.
+
+### Mining needs three acquisition strata
+
+- `top_positive` efficiently harvests rare positives after a seed probe exists.
+- `boundary` finds the mistakes that improve the decision surface.
+- `low_negative` is required to estimate hidden false negatives and justify stopping. Auditing only high scores measures precision but says little about recall.
+- Diversity selection inside each stratum avoids spending audit calls on adjacent video frames.
+- Rare-positive seed probes need balanced loss. With only 6 positives and 289 negatives, unweighted BCE can collapse toward all-negative predictions.
+
+### Evaluation needs a reference firewall
+
+- A legacy labeled set is not a convenient source of seeds. It must remain unread until model weights and validation threshold are frozen.
+- Train/validation must be isolated by date, session, location, or another leakage-resistant group. Random frame splits are invalid for video.
+- Thresholds come from validation predictions, not the external reference and not a hardcoded 0.5.
+- Retraining on all labels changes score calibration. Do not reuse a threshold derived from a different fitted probe without a reserved calibration set.
+
+### DINOv3 and deployment
+
+- Preserve source aspect ratio. DINOv3 RoPE supports arbitrary shapes; 224x126 substantially outperformed forced-square inputs for the 16:9 garage view.
+- Higher resolution is not automatically better for a small linear-probe dataset. Use a resolution sweep.
+- Cache the full embedding universe once. Training, scoring, and repeated active sampling should not rerun the backbone.
+- The combined ONNX backbone and probe loaded successfully in ONNX Runtime with input shape `(batch, 3, 126, 224)`.
+
+## Remaining Gaps
+
+- No augmentation or multi-crop feature averaging support.
+- No single `iterate` orchestrator. The individual commands now cover the loop reproducibly, but an agent still sequences visual-audit rounds.
+- No end-to-end fixture test that runs a miniature embed-to-export pipeline with a real backbone; current tests cover workflow data contracts without downloading model weights.
+- Resolution sweep and frame extraction exist but have not been rerun end-to-end in this public repository.
+- ONNX export still emits a PyTorch dynamo `dynamic_axes` deprecation warning.
+- The 839-image manifest still needs final split training and frozen-reference evaluation after the toolchain commit.
+
+## Pitfalls
+
+| Pitfall | Consequence | Prevention |
+|---|---|---|
+| Weak or non-visual final auditor | Mining silently fails and falls back to legacy labels | Require GPT-5.6 SOL or equivalent for audit |
+| Visible proposed labels during audit | Reviewer repeats model bias | Use `contact-sheet --blind` |
+| Missing audit IDs or sidecars | Corrections cannot be mapped reliably | Validate exact coverage with `merge-audits --expected` |
+| Unweighted seed training | Rare positives disappear | Use `train --balanced` |
+| No low-negative audit | Recall is unknown despite strong AP | Reserve 20% of active batches for `low_negative` |
+| Random frame split | Temporal duplicates inflate metrics | Split by date/session/location |
+| Reference used during mining | Reproduction claim becomes invalid | Seal reference until model and threshold are frozen |
+| Hardcoded threshold 0.5 | Deployment operating point is arbitrary | Derive threshold on validation only |
+| Square resize | Aspect distortion and lower AP | Preserve aspect ratio, e.g. `224x126` |
+| LM Studio reasoning consumes output tokens | Empty label response | Use at least 512 tokens and resumable incremental writes |

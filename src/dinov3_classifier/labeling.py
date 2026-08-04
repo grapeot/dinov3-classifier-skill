@@ -100,8 +100,8 @@ def label_subset(
     """
     if sample_file is not None:
         with open(sample_file, encoding="utf-8") as f:
-            sample = [json.loads(line)["image"] for line in f if line.strip()]
-        print(f"Loaded {len(sample)} images from {sample_file}")
+            sample_records = [json.loads(line) for line in f if line.strip()]
+        print(f"Loaded {len(sample_records)} images from {sample_file}")
     else:
         data_dir = Path(data_dir)
         extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -111,7 +111,9 @@ def label_subset(
         if not all_images:
             raise ValueError(f"no images found in {data_dir}")
         rng = random.Random(seed)
-        sample = rng.sample(all_images, min(count, len(all_images)))
+        sample_records = [{"image": str(path)} for path in rng.sample(all_images, min(count, len(all_images)))]
+
+    sample = [record["image"] for record in sample_records]
 
     # Skip already-labeled images if output file exists (resume support)
     already_labeled = set()
@@ -127,11 +129,12 @@ def label_subset(
         out_file = open(output, "a", encoding="utf-8")
 
     results = []
-    for i, img_path in enumerate(sample):
+    for i, (img_path, sample_record) in enumerate(zip(sample, sample_records)):
         if str(img_path) in already_labeled:
             continue
         try:
             result = label_image(img_path, query, base_url, model)
+            result = {**sample_record, **result}
             results.append(result)
             if out_file is not None:
                 out_file.write(json.dumps(result, ensure_ascii=False) + "\n")
@@ -139,7 +142,11 @@ def label_subset(
             print(f"  [{i+1}/{len(sample)}] {Path(img_path).name}: {result['label']} (conf={result['confidence']:.2f})")
         except Exception as exc:
             print(f"  [{i+1}/{len(sample)}] {Path(img_path).name}: ERROR {exc}")
-            results.append({"image": str(img_path), "query": query, "label": "error", "raw_response": str(exc), "confidence": 0.0})
+            result = {**sample_record, "image": str(img_path), "query": query, "label": "error", "raw_response": str(exc), "confidence": 0.0}
+            results.append(result)
+            if out_file is not None:
+                out_file.write(json.dumps(result, ensure_ascii=False) + "\n")
+                out_file.flush()
 
     if out_file is not None:
         out_file.close()
