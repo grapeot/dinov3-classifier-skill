@@ -84,6 +84,7 @@ LM Studio provides an optional local adapter for generating inexpensive candidat
 - A local HTTP server that serves HTML and optimized images without exposing private JSONL queues
 - Owner override management, calibration sign-offs, deployment sign-offs, and artifact-bound ONNX export
 - Optional split-safe DINO-to-CNN distillation with deterministic capped teacher-universe sampling
+- Student candidate inspection, unapproved candidate ONNX export, and direct checkpoint/ONNX manifest scoring
 
 The CLI primitives are orchestrated step by step by the agent workflow. Run `dinov3-classifier --help` to list available subcommands. See [`skills/skill.md`](skills/skill.md) for the full execution guide.
 
@@ -97,6 +98,10 @@ The static server enforces an allowlist. It serves generated HTML pages and opti
 
 The workflow was validated on a private garage-door dataset through deterministic retraining and generation of the final disagreement cohort. The current signed final export remains intentionally blocked on task-owner review; an earlier provisional ONNX smoke test is not the final artifact. See [`docs/case-study-garage.md`](docs/case-study-garage.md) for methodology, empirical results, and limitations.
 
+`distill` writes `student_candidate.pt`. Use `inspect-student` to validate its schema, exact timm version, candidate flags, preprocessing, and source provenance without opening any manifest image. `export-student-candidate` creates an ONNX candidate plus a hash-bound sidecar; both retain `artifact_role: candidate` and `deployment_approved: false`. `score-student` reads ordered manifest rows directly and produces raw logits, probabilities, image and artifact hashes, preprocessing, and runtime provenance for workbench review.
+
+Candidate export is not deployment approval. A student must still be scored over the complete review universe, compared against the reviewed teacher, pass complete disagreement review, and receive explicit task-owner approval. This repository does not provide an approved student deployment export.
+
 Current limitations include:
 
 - No backbone fine-tuning
@@ -105,7 +110,7 @@ Current limitations include:
 - No browser-based manifest editing
 - Workbench model comparisons are limited to two models
 - No public image test fixture that runs the full backbone end to end in continuous integration
-- Distilled students remain candidate checkpoints until student-specific review and gated export are implemented
+- Distilled students remain unapproved candidates; the complete disagreement-review and owner-approval gate has no approved student export command
 
 ## Documentation
 

@@ -19,7 +19,7 @@ frozen DINOv3 ViT-S/16 -> 384-dimensional CLS token -> linear probe
                  +-> validation metrics and operating threshold
                  +-> dataset/model workbench and private review queues
                  +-> signed combined ONNX export
-                 +-> split-safe embeddings/raw logits -> optional CNN student candidate
+                 +-> split-safe embeddings/raw logits -> inspect/score optional CNN student candidate
 ```
 
 The agent manages sequencing and decision boundaries. The CLI handles deterministic transformations, validation, provenance tracking, and export verification. The task owner holds ultimate authority over positive and negative business definitions.
@@ -54,17 +54,23 @@ L = hard_weight * BCE(owner labels)
   + embedding_weight * centered_cosine(projected_feature, teacher_feature)
 ```
 
-Sparse hard labels use a global-density correction so their configured loss weight does not depend on random per-batch label counts. Class balancing remains a separate option. The projector and teacher center are retained in the training checkpoint; the projector is excluded from the candidate deployment checkpoint and ONNX graph.
+Sparse hard labels use a global-density correction so their configured loss weight does not depend on random per-batch label counts. Class balancing remains a separate option. The projector and teacher center are retained in the training checkpoint; the projector is excluded from `student_candidate.pt` and its ONNX graph.
 
 MobileNet-style pooled BatchNorm cannot train on a singleton batch. A deterministic batch sampler merges a final singleton into the preceding batch instead of dropping it, so every selected row remains present in every epoch.
 
 When the complete teacher universe is too expensive, `--max-teacher-rows` retains every labeled row and samples unlabeled rows proportionally by `(stratum, teacher-logit decile)`. Every non-empty cell receives at least one row whenever unlabeled rows are requested. `--selection-seed` controls this fixed dataset transformation independently from the student training seed. Checkpoints record source and selected row counts, ordered selected-path digest, selected-cell counts, and both seeds.
 
-Student checkpoints also bind architecture, exact timm version, image dimensions, letterbox and normalization contract, labels, validation-derived operating point, source artifact hashes, and training hyperparameters. `distill` emits candidates only. Direct student ONNX deployment remains outside the CLI until student scoring, complete disagreement review, deployment sign-off, and post-quantization threshold validation are integrated.
+Student checkpoints also bind architecture, exact timm version, image dimensions, letterbox and normalization contract, labels, validation-derived operating point, source artifact hashes, and training hyperparameters. `distill` emits `student_candidate.pt` with `artifact_role: candidate` and `deployment_approved: false`.
+
+`inspect-student` validates the candidate schema, exact runtime timm version, required metadata, source hashes, preprocessing, and projector-free state without constructing the network or opening manifest images. `export-student-candidate` wraps the candidate exporter and writes a single-logit ONNX graph plus a sidecar that repeats the candidate flags, checkpoint and graph hashes, and source provenance. This export exists for parity measurement and disagreement review; it does not approve deployment.
+
+`score-student` accepts either a checkpoint or a hash-bound ONNX candidate. It rejects duplicate manifest paths, missing selected images, unsupported preprocessing or dimensions, sidecar substitution, and graph hash drift. Rows retain manifest order. The versioned NPZ stores one raw logit and sigmoid probability per image, ordered paths and image hashes, candidate and manifest hashes, source provenance, preprocessing, split, and runtime. Its `paths`, `probs`, `classifier_sha256`, and ordered-path `universe_sha256` fields remain consumable by the existing workbench. Checkpoint and ONNX scores must pass parity before review.
+
+No CLI promotes a student to an approved deployment. The complete teacher-versus-student disagreement cohort still requires explicit owner verdicts and owner approval, and any later deployment export requires a separate gated design.
 
 ### Visual workbench
 
-The `visualize-dataset` command ranks labelled samples by distance to a supplied decision threshold. The `visualize-models` command compares score artifacts from two models evaluated over the same ordered embedding universe, outputting every disagreeing prediction when `--count 0` is specified. Score files and review queues embed classifier, universe, comparison, and cohort digests.
+The `visualize-dataset` command ranks labelled samples by distance to a supplied decision threshold. The `visualize-models` command compares score artifacts from two models evaluated over the same ordered image universe, outputting every disagreeing prediction when `--count 0` is specified. Score files use the ordered-path digest as universe identity and retain their source embedding, manifest, or candidate provenance separately. Review queues embed classifier, universe, comparison, and cohort digests.
 
 Generated workbench pages contain optimized JPEG assets and display filenames rather than absolute paths. Machine-readable queues are saved to a separate private directory outside the static web root.
 
@@ -131,6 +137,6 @@ Current system boundaries:
 - No browser-side manifest editing
 - Comparison restricted to exactly two models
 - No public real-backbone end-to-end integration test in CI
-- No gated student scoring, disagreement-review, or deployment-export command yet
+- No approved student deployment export; candidate scoring feeds the existing disagreement workbench, but complete owner review and a separate approval-bound export remain mandatory
 
 Future extensions may include multi-crop feature averaging, a resumable active-learning loop orchestrator, support for comparing more than two models, browser-based review exports, gated student deployment, and hardware-specific deployment acceleration.

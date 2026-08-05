@@ -40,9 +40,12 @@ Automated and manual tests prioritize workflow contracts that can silently compr
 - Deterministic capped teacher selection, complete owner-label retention, stratum/logit-cell coverage, and ordered path identity
 - Unlabeled validation-universe rows, singleton-batch redistribution without row loss, and modified-image hash rejection
 - CLI forwarding of independent teacher-selection and student-training seeds
-- Candidate checkpoint metadata, teacher-center retention, and projector exclusion from deployment state
-- ONNX graph validation and hash-bound preprocessing/threshold sidecars
-- Real tagged MobileNetV4 PyTorch/ONNX Runtime logit parity when `distillation` and `inference` extras are installed
+- `student_candidate.pt` naming, explicit candidate/unapproved flags, teacher-center retention, and projector exclusion from candidate state
+- CLI parser and dispatch coverage for student inspection, candidate export, and checkpoint/ONNX scoring
+- Inspection rejection for invalid schema, metadata role, and exact timm-version mismatch without image access
+- ONNX graph validation plus source-provenance, preprocessing, threshold, checkpoint, and graph hash sidecars
+- Manifest duplicate/missing-path rejection and versioned score provenance
+- Direct-image checkpoint/ONNX Runtime scoring parity, plus real tagged MobileNetV4 raw-logit parity when `distillation` and `inference` extras are installed
 
 GitHub Actions executes the dependency-light synthetic suite on Python 3.11 for pushes to `master` and pull requests. Optional timm/ONNX Runtime integration tests skip when those extras are absent.
 
@@ -67,6 +70,8 @@ The private distillation integration additionally verifies labeled-only and full
 - Confirm that generated deployment prompts specify the reviewed image resolution, label names, sigmoid semantics, and threshold.
 - Confirm that every row in the final disagreement cohort has explicit task-owner review entries before creating deployment sign-offs.
 - For capped distillation, verify that every recipe and student seed uses the same ordered selection digest and selection seed.
+- Inspect every frozen student with `inspect-student`, verify checkpoint/ONNX score parity, and generate the complete teacher-versus-student disagreement cohort before requesting owner approval.
+- Confirm student checkpoints and sidecars remain `artifact_role: candidate` and `deployment_approved: false`; no candidate export is an approved deployment.
 - Compare quantized AP, score calibration, and the quantized validation threshold; do not reuse the float threshold automatically.
 
 ## Known Test Gaps

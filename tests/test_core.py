@@ -40,6 +40,47 @@ def test_embedding_provenance_rejects_mismatch(tmp_path):
         validate_embedding_provenance(probe, str(cache))
 
 
+def test_score_uses_ordered_paths_as_universe_identity(tmp_path):
+    import hashlib
+    import json
+    from argparse import Namespace
+
+    from dinov3_classifier.cli import cmd_score
+    from dinov3_classifier.data import file_sha256
+    from dinov3_classifier.training import LinearProbe
+
+    paths = ["second.jpg", "first.jpg"]
+    cache = tmp_path / "cache.npz"
+    np.savez(
+        cache,
+        features=np.zeros((2, 3), dtype=np.float32),
+        paths=np.asarray(paths),
+        image_size=np.asarray("32x16"),
+    )
+    classifier = tmp_path / "probe.pt"
+    LinearProbe(in_dim=3).save(classifier, metadata={"image_size": "32x16"})
+    output = tmp_path / "scores.npz"
+
+    assert cmd_score(
+        Namespace(
+            embeddings=str(cache),
+            classifier=str(classifier),
+            image_size="32x16",
+            batch_size=2,
+            output=str(output),
+        )
+    ) == 0
+
+    expected = hashlib.sha256(
+        json.dumps(paths, separators=(",", ":")).encode()
+    ).hexdigest()
+    scores = np.load(output)
+    assert scores["paths"].tolist() == paths
+    assert scores["universe_sha256"].item() == expected
+    assert scores["ordered_paths_sha256"].item() == expected
+    assert scores["source_embeddings_sha256"].item() == file_sha256(cache)
+
+
 def test_linear_probe_creation():
     from dinov3_classifier.training import LinearProbe
     probe = LinearProbe(in_dim=384, num_heads=1)

@@ -26,6 +26,8 @@ from .training import LinearProbe, select_f1_threshold
 
 TEACHER_ARTIFACT_SCHEMA = 2
 STUDENT_CHECKPOINT_SCHEMA = 1
+STUDENT_SCORE_SCHEMA = 1
+STUDENT_ARTIFACT_ROLE = "candidate"
 STUDENT_PREPROCESSING = {
     "resize": "letterbox",
     "letterbox_fill_rgb": [114, 114, 114],
@@ -74,6 +76,122 @@ def _package_version(name: str) -> str | None:
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+def _is_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value.lower())
+    )
+
+
+def validate_student_candidate_metadata(
+    metadata: dict,
+    *,
+    state_dict: dict[str, torch.Tensor] | None = None,
+    require_runtime_timm: bool = True,
+) -> None:
+    """Validate the fail-closed metadata contract shared by candidate artifacts."""
+    if metadata.get("schema_version") != STUDENT_CHECKPOINT_SCHEMA:
+        raise ValueError("unsupported student checkpoint schema")
+    if metadata.get("artifact_role") != STUDENT_ARTIFACT_ROLE:
+        raise ValueError("student artifact_role must be candidate")
+    if metadata.get("deployment_approved") is not False:
+        raise ValueError("student candidate must set deployment_approved=false")
+    if not isinstance(metadata.get("architecture"), str) or not metadata["architecture"].strip():
+        raise ValueError("student candidate requires a non-empty architecture")
+    for field in ("teacher_dim", "student_feature_dim"):
+        if type(metadata.get(field)) is not int or metadata[field] < 1:
+            raise ValueError(f"student candidate requires a positive {field}")
+    image_size = metadata.get("image_size_hw")
+    if (
+        not isinstance(image_size, (list, tuple))
+        or len(image_size) != 2
+        or any(type(value) is not int or value < 1 for value in image_size)
+    ):
+        raise ValueError("student candidate requires positive image_size_hw values")
+    for field in ("teacher_artifact_sha256", "manifest_sha256"):
+        if not _is_sha256(metadata.get(field)):
+            raise ValueError(f"student candidate requires a valid {field}")
+    if type(metadata.get("seed")) is not int:
+        raise ValueError("student candidate requires an integer seed")
+    if not isinstance(metadata.get("teacher_selection"), dict) or not metadata["teacher_selection"]:
+        raise ValueError("student candidate requires teacher_selection metadata")
+    if not isinstance(metadata.get("training_config"), dict) or not metadata["training_config"]:
+        raise ValueError("student candidate requires training_config metadata")
+    if type(metadata.get("pretrained")) is not bool:
+        raise ValueError("student candidate requires pretrained metadata")
+    if metadata.get("labels") != {"negative": "no", "positive": "yes"}:
+        raise ValueError("student candidate requires explicit no/yes label semantics")
+    if metadata.get("preprocessing") != STUDENT_PREPROCESSING:
+        raise ValueError("student candidate preprocessing contract is unsupported")
+    operating_point = metadata.get("validation_operating_point")
+    threshold = operating_point.get("threshold") if isinstance(operating_point, dict) else None
+    if (
+        type(threshold) not in {int, float}
+        or not math.isfinite(threshold)
+        or not 0 <= threshold <= 1
+    ):
+        raise ValueError("student candidate requires a finite validation threshold in [0, 1]")
+    required_timm = metadata.get("timm_version")
+    if not isinstance(required_timm, str) or not required_timm:
+        raise ValueError("student candidate requires an exact timm version")
+    if require_runtime_timm:
+        runtime_timm = _package_version("timm")
+        if required_timm != runtime_timm:
+            raise ValueError(
+                f"student checkpoint requires timm={required_timm}, runtime has {runtime_timm}"
+            )
+    if state_dict is not None:
+        if not state_dict or any(not isinstance(value, torch.Tensor) for value in state_dict.values()):
+            raise ValueError("student candidate requires a non-empty tensor state_dict")
+        if any(key.startswith("projector.") for key in state_dict):
+            raise ValueError("student candidate state_dict must exclude the training projector")
+
+
+def load_student_candidate_checkpoint(
+    checkpoint_path: str | Path, *, require_runtime_timm: bool = True
+) -> dict:
+    """Load and validate a candidate checkpoint without constructing or running its model."""
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if not isinstance(checkpoint, dict):
+        raise ValueError("student checkpoint must contain a metadata dictionary")
+    if not isinstance(checkpoint.get("state_dict"), dict):
+        raise ValueError("student candidate requires a state_dict")
+    validate_student_candidate_metadata(
+        checkpoint,
+        state_dict=checkpoint.get("state_dict"),
+        require_runtime_timm=require_runtime_timm,
+    )
+    return checkpoint
+
+
+def inspect_student_candidate(checkpoint_path: str | Path) -> dict:
+    """Return machine-readable candidate metadata without loading source images."""
+    checkpoint = load_student_candidate_checkpoint(checkpoint_path)
+    state_dict = checkpoint["state_dict"]
+    report = {
+        key: value
+        for key, value in checkpoint.items()
+        if key not in {"state_dict", "teacher_center"}
+    }
+    report.update(
+        {
+            "checkpoint_sha256": sha256_file(checkpoint_path),
+            "state_dict": {
+                "tensor_count": len(state_dict),
+                "parameter_count": sum(value.numel() for value in state_dict.values()),
+                "contains_projector": any(key.startswith("projector.") for key in state_dict),
+            },
+            "validation": {
+                "schema": "valid",
+                "metadata": "valid",
+                "timm_runtime": "exact_match",
+            },
+        }
+    )
+    return report
 
 
 def _read_embedding_image_size(cache: np.lib.npyio.NpzFile, declared_size: str | None) -> str:
@@ -647,7 +765,7 @@ def _evaluate_student(model: DistillationStudent, loader: DataLoader, device: to
     return result
 
 
-def _deployment_state_dict(model: DistillationStudent) -> dict[str, torch.Tensor]:
+def _candidate_state_dict(model: DistillationStudent) -> dict[str, torch.Tensor]:
     return {
         key: value.detach().cpu()
         for key, value in model.state_dict().items()
@@ -656,15 +774,8 @@ def _deployment_state_dict(model: DistillationStudent) -> dict[str, torch.Tensor
 
 
 def export_student_onnx(checkpoint_path: str | Path, output_path: str | Path) -> Path:
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if checkpoint.get("schema_version") != STUDENT_CHECKPOINT_SCHEMA:
-        raise ValueError("unsupported student checkpoint schema")
-    runtime_timm_version = _package_version("timm")
-    if checkpoint.get("timm_version") != runtime_timm_version:
-        raise ValueError(
-            f"student checkpoint requires timm={checkpoint.get('timm_version')}, "
-            f"runtime has {runtime_timm_version}"
-        )
+    """Export an explicitly unapproved student candidate to ONNX."""
+    checkpoint = load_student_candidate_checkpoint(checkpoint_path)
     model = DistillationStudent(
         checkpoint["architecture"],
         checkpoint["teacher_dim"],
@@ -675,7 +786,7 @@ def export_student_onnx(checkpoint_path: str | Path, output_path: str | Path) ->
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
 
-    class DeploymentWrapper(nn.Module):
+    class CandidateWrapper(nn.Module):
         def __init__(self, student: DistillationStudent) -> None:
             super().__init__()
             self.student = student
@@ -684,13 +795,13 @@ def export_student_onnx(checkpoint_path: str | Path, output_path: str | Path) ->
             logits, _ = self.student(images)
             return logits
 
-    deployment_model = DeploymentWrapper(model)
-    deployment_model.eval()
+    candidate_model = CandidateWrapper(model)
+    candidate_model.eval()
     height, width = checkpoint["image_size_hw"]
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
-        deployment_model,
+        candidate_model,
         torch.zeros(1, 3, height, width),
         output_path,
         input_names=["image"],
@@ -704,18 +815,233 @@ def export_student_onnx(checkpoint_path: str | Path, output_path: str | Path) ->
     onnx.checker.check_model(onnx.load(output_path))
     sidecar = {
         "schema_version": checkpoint["schema_version"],
+        "artifact_role": STUDENT_ARTIFACT_ROLE,
+        "deployment_approved": False,
+        "candidate_sha256": sha256_file(checkpoint_path),
         "checkpoint_sha256": sha256_file(checkpoint_path),
         "onnx_sha256": sha256_file(output_path),
         "architecture": checkpoint["architecture"],
+        "teacher_dim": checkpoint["teacher_dim"],
+        "student_feature_dim": checkpoint["student_feature_dim"],
         "image_size_hw": checkpoint["image_size_hw"],
+        "teacher_artifact_sha256": checkpoint["teacher_artifact_sha256"],
+        "manifest_sha256": checkpoint["manifest_sha256"],
+        "seed": checkpoint["seed"],
+        "teacher_selection": checkpoint["teacher_selection"],
+        "timm_version": checkpoint["timm_version"],
+        "pretrained": checkpoint["pretrained"],
         "labels": checkpoint["labels"],
         "preprocessing": checkpoint["preprocessing"],
         "operating_point": checkpoint["validation_operating_point"],
+        "validation_operating_point": checkpoint["validation_operating_point"],
+        "training_config": checkpoint["training_config"],
     }
     output_path.with_suffix(output_path.suffix + ".json").write_text(
         json.dumps(sidecar, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return output_path
+
+
+def load_student_candidate_sidecar(onnx_path: str | Path) -> dict:
+    """Validate a candidate ONNX sidecar and its exact graph hash."""
+    onnx_path = Path(onnx_path)
+    sidecar_path = onnx_path.with_suffix(onnx_path.suffix + ".json")
+    if not sidecar_path.is_file():
+        raise ValueError(f"student candidate ONNX sidecar is missing: {sidecar_path}")
+    try:
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as error:
+        raise ValueError(f"invalid student candidate ONNX sidecar: {sidecar_path}") from error
+    validate_student_candidate_metadata(sidecar, require_runtime_timm=False)
+    if not _is_sha256(sidecar.get("candidate_sha256")):
+        raise ValueError("student candidate ONNX sidecar requires candidate_sha256")
+    if sidecar.get("checkpoint_sha256") != sidecar["candidate_sha256"]:
+        raise ValueError("student candidate ONNX sidecar checkpoint hash mismatch")
+    actual_onnx_hash = sha256_file(onnx_path)
+    if sidecar.get("onnx_sha256") != actual_onnx_hash:
+        raise ValueError("student candidate ONNX hash mismatch")
+    return sidecar
+
+
+class StudentScoringDataset(Dataset):
+    def __init__(self, paths: list[str], image_size: tuple[int, int]) -> None:
+        self.paths = paths
+        self.transform = build_student_transform(image_size, augment=False)
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        with Image.open(self.paths[index]) as image:
+            return self.transform(image.convert("RGB"))
+
+
+def _student_manifest_paths(manifest_path: str | Path, split: str | None) -> list[str]:
+    records = load_manifest(manifest_path)
+    all_paths = [record.get("image") for record in records]
+    if any(not isinstance(path, str) or not path.strip() for path in all_paths):
+        raise ValueError("student scoring manifest requires non-empty image paths")
+    if len(all_paths) != len(set(all_paths)):
+        raise ValueError("student scoring manifest contains duplicate image paths")
+    paths = [
+        str(record["image"])
+        for record in records
+        if split is None or record.get("split") == split
+    ]
+    if not paths:
+        raise ValueError("student scoring selected zero manifest rows")
+    missing = [path for path in paths if not Path(path).is_file()]
+    if missing:
+        raise ValueError(f"student scoring manifest has {len(missing)} missing images: {missing[:3]}")
+    return paths
+
+
+def _candidate_model(checkpoint: dict, device: torch.device) -> DistillationStudent:
+    model = DistillationStudent(
+        checkpoint["architecture"],
+        checkpoint["teacher_dim"],
+        tuple(checkpoint["image_size_hw"]),
+        pretrained=False,
+        include_projector=False,
+    )
+    model.load_state_dict(checkpoint["state_dict"])
+    return model.to(device).eval()
+
+
+def score_student_candidate(
+    candidate_path: str | Path,
+    manifest_path: str | Path,
+    output_path: str | Path,
+    *,
+    candidate_format: str,
+    split: str | None = None,
+    batch_size: int = 32,
+    device_name: str = "auto",
+) -> dict:
+    """Score manifest images with a checkpoint or hash-bound candidate ONNX graph."""
+    if batch_size < 1:
+        raise ValueError("student scoring batch size must be positive")
+    candidate_path = Path(candidate_path)
+    paths = _student_manifest_paths(manifest_path, split)
+
+    if candidate_format == "checkpoint":
+        metadata = load_student_candidate_checkpoint(candidate_path)
+        device = _resolve_device(device_name)
+        if device.type == "cuda" and not torch.cuda.is_available():
+            raise ValueError("CUDA was requested but is not available")
+        if device.type == "mps" and not torch.backends.mps.is_available():
+            raise ValueError("MPS was requested but is not available")
+        model = _candidate_model(metadata, device)
+        loader = DataLoader(
+            StudentScoringDataset(paths, tuple(metadata["image_size_hw"])),
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+        )
+        batches = []
+        with torch.no_grad():
+            for images in loader:
+                batch_logits, _ = model(images.to(device))
+                batches.append(batch_logits.detach().cpu().numpy())
+        logits = np.concatenate(batches).astype(np.float32, copy=False)
+        candidate_sha256 = sha256_file(candidate_path)
+        artifact_sha256 = candidate_sha256
+        runtime = {
+            "backend": "pytorch",
+            "device": str(device),
+            "torch_version": torch.__version__,
+            "timm_version": _package_version("timm"),
+        }
+        onnx_sha256 = None
+    elif candidate_format == "onnx":
+        metadata = load_student_candidate_sidecar(candidate_path)
+        if device_name == "mps":
+            raise ValueError("ONNX Runtime student scoring does not support the mps device")
+        try:
+            import onnxruntime as ort
+        except ImportError as error:
+            raise RuntimeError("ONNX scoring requires: uv pip install -e '.[inference]'") from error
+        available = ort.get_available_providers()
+        if device_name == "cuda":
+            if "CUDAExecutionProvider" not in available:
+                raise ValueError("CUDAExecutionProvider was requested but is not available")
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        elif device_name in {"auto", "cpu"}:
+            providers = (
+                ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                if device_name == "auto" and "CUDAExecutionProvider" in available
+                else ["CPUExecutionProvider"]
+            )
+        else:
+            raise ValueError(f"unsupported ONNX Runtime device: {device_name}")
+        session = ort.InferenceSession(str(candidate_path), providers=providers)
+        if [value.name for value in session.get_inputs()] != ["image"]:
+            raise ValueError("student candidate ONNX requires one input named image")
+        if [value.name for value in session.get_outputs()] != ["logit"]:
+            raise ValueError("student candidate ONNX requires one output named logit")
+        loader = DataLoader(
+            StudentScoringDataset(paths, tuple(metadata["image_size_hw"])),
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+        )
+        batches = [
+            np.asarray(session.run(["logit"], {"image": images.numpy()})[0]).reshape(-1)
+            for images in loader
+        ]
+        logits = np.concatenate(batches).astype(np.float32, copy=False)
+        candidate_sha256 = metadata["candidate_sha256"]
+        artifact_sha256 = sha256_file(candidate_path)
+        onnx_sha256 = artifact_sha256
+        runtime = {
+            "backend": "onnxruntime",
+            "device": device_name,
+            "providers": session.get_providers(),
+            "onnxruntime_version": ort.__version__,
+        }
+    else:
+        raise ValueError(f"unsupported student candidate format: {candidate_format}")
+
+    if logits.ndim != 1 or len(logits) != len(paths) or not np.isfinite(logits).all():
+        raise ValueError("student candidate must output one finite raw logit per image")
+    probabilities = torch.sigmoid(torch.from_numpy(logits)).numpy()
+    ordered_paths_sha256 = sha256_ordered_paths(paths)
+    manifest_sha256 = sha256_file(manifest_path)
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": np.asarray(STUDENT_SCORE_SCHEMA),
+        "artifact_role": np.asarray("candidate_score"),
+        "deployment_approved": np.asarray(False),
+        "paths": np.asarray(paths),
+        "image_sha256": np.asarray([sha256_file(path) for path in paths]),
+        "ordered_paths_sha256": np.asarray(ordered_paths_sha256),
+        "universe_sha256": np.asarray(ordered_paths_sha256),
+        "logits": logits,
+        "probs": probabilities,
+        "candidate_sha256": np.asarray(candidate_sha256),
+        "candidate_artifact_sha256": np.asarray(artifact_sha256),
+        "classifier_sha256": np.asarray(candidate_sha256),
+        "candidate_format": np.asarray(candidate_format),
+        "manifest_sha256": np.asarray(manifest_sha256),
+        "source_manifest_sha256": np.asarray(metadata["manifest_sha256"]),
+        "teacher_artifact_sha256": np.asarray(metadata["teacher_artifact_sha256"]),
+        "split": np.asarray(split or ""),
+        "image_size_hw": np.asarray(metadata["image_size_hw"], dtype=np.int64),
+        "preprocessing": np.asarray(json.dumps(metadata["preprocessing"], sort_keys=True)),
+        "runtime": np.asarray(json.dumps(runtime, sort_keys=True)),
+    }
+    if onnx_sha256 is not None:
+        payload["onnx_sha256"] = np.asarray(onnx_sha256)
+    np.savez(output_path, **payload)
+    return {
+        "rows": len(paths),
+        "output": str(output_path),
+        "candidate_sha256": candidate_sha256,
+        "manifest_sha256": manifest_sha256,
+        "ordered_paths_sha256": ordered_paths_sha256,
+        "runtime": runtime,
+    }
 
 
 def train_distillation_student(
@@ -938,7 +1264,7 @@ def train_distillation_student(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     training_checkpoint = output_dir / "student_training.pt"
-    deployment_checkpoint = output_dir / "student_deployment.pt"
+    candidate_checkpoint = output_dir / "student_candidate.pt"
     common = {
         "schema_version": STUDENT_CHECKPOINT_SCHEMA,
         "architecture": architecture,
@@ -979,9 +1305,17 @@ def train_distillation_student(
         },
         training_checkpoint,
     )
-    torch.save({**common, "state_dict": _deployment_state_dict(model)}, deployment_checkpoint)
+    torch.save(
+        {
+            **common,
+            "artifact_role": STUDENT_ARTIFACT_ROLE,
+            "deployment_approved": False,
+            "state_dict": _candidate_state_dict(model),
+        },
+        candidate_checkpoint,
+    )
     training_checkpoint_sha256 = sha256_file(training_checkpoint)
-    deployment_checkpoint_sha256 = sha256_file(deployment_checkpoint)
+    candidate_checkpoint_sha256 = sha256_file(candidate_checkpoint)
     summary = {
         **common,
         "device": str(device),
@@ -998,9 +1332,9 @@ def train_distillation_student(
         },
         "training_checkpoint": str(training_checkpoint),
         "training_checkpoint_sha256": training_checkpoint_sha256,
-        "deployment_checkpoint": str(deployment_checkpoint),
-        "deployment_checkpoint_sha256": deployment_checkpoint_sha256,
-        "projector_in_deployment": False,
+        "candidate_checkpoint": str(candidate_checkpoint),
+        "candidate_checkpoint_sha256": candidate_checkpoint_sha256,
+        "projector_in_candidate": False,
         "history": history,
     }
     (output_dir / "summary.json").write_text(
