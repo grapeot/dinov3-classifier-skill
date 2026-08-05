@@ -482,7 +482,47 @@ dinov3-classifier score-student \
   --output ./data/distillation/runs/<run>/student_onnx_scores.npz
 ```
 
-Require checkpoint/ONNX raw-logit parity, then use `visualize-models --count 0` to produce the complete teacher-versus-student disagreement cohort. Every disagreement still needs an explicit owner verdict, followed by owner approval. No command in this repository converts a student candidate into an approved deployment, and the existing reviewed DINO `export` gate must not be bypassed or repurposed. Quantized models require their own validation threshold; never inherit the float threshold automatically.
+Require checkpoint/ONNX raw-logit parity, then use `visualize-models --count 0` to produce the complete teacher-versus-student disagreement cohort. Every disagreement still needs an explicit owner verdict, followed by owner approval.
+
+For a compiled or converted runtime artifact, create a target-neutral hardware plan only from the current ONNX score artifact:
+
+```bash
+dinov3-classifier create-hardware-plan \
+  --candidate-onnx ./data/distillation/runs/<run>/student_candidate.onnx \
+  --scores ./data/distillation/runs/<run>/student_onnx_scores.npz \
+  --manifest ./data/manifest_split.jsonl \
+  --split validation \
+  --runtime-artifact ./data/distillation/runs/<run>/<compiled-artifact> \
+  --target <safe-target-id> \
+  --runtime-name <safe-runtime-id> \
+  --runtime-version <safe-version-id> \
+  --min-average-precision <minimum-ap> \
+  --max-mean-absolute-probability-error <maximum-mean-error> \
+  --max-latency-p95-ms <maximum-p95-ms> \
+  --output ./data/distillation/runs/<run>/hardware_plan.json
+```
+
+Run the identified artifact with a separate target-specific harness. Do not add a vendor command or arbitrary runner to this CLI. Bootstrap implementations are available for [ESP32-S3 / ESP-DL](../examples/hardware/esp32s3_espdl/) and [RK3588 / RKNN](../examples/hardware/rk3588_rknn/); their READMEs document vendor tooling and device setup. The harness must write exactly one run header followed by one observation per plan row, in order:
+
+```json
+{"record_type":"run","schema_version":1,"plan_id":"<plan-id>","runtime_artifact_sha256":"<sha256>","target":"<id>","runtime_name":"<id>","runtime_version":"<id>"}
+{"record_type":"observation","index":0,"image_sha256":"<sha256>","logit":0.0,"inference_ms":1.0}
+```
+
+Evaluate the returned observations:
+
+```bash
+dinov3-classifier evaluate-hardware \
+  --plan ./data/distillation/runs/<run>/hardware_plan.json \
+  --candidate-onnx ./data/distillation/runs/<run>/student_candidate.onnx \
+  --runtime-artifact ./data/distillation/runs/<run>/<compiled-artifact> \
+  --observations ./data/distillation/runs/<run>/hardware_observations.jsonl \
+  --output ./data/distillation/runs/<run>/hardware_result.json
+```
+
+The evaluator selects a fresh maximum-F1 threshold from hardware logits and separately reports parity at the candidate source threshold. Exit `0` means all three inclusive gates passed. Exit `1` means a valid result was written with `status: fail`; schema or integrity errors write no result and raise. Plans and results are path-free and always retain `deployment_approved: false`.
+
+No command in this repository converts a student candidate or hardware result into an approved deployment, and the existing reviewed DINO `export` gate must not be bypassed or repurposed. Quantized models require their own hardware-derived validation threshold; never inherit the float threshold automatically.
 
 ## Phase 6: Deployment
 

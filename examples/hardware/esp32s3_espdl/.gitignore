@@ -1,0 +1,29 @@
+# Build and local tooling
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/dependencies.lock
+firmware/managed_components/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Model binaries and conversion outputs (never commit)
+model/*.espdl
+model/*.onnx
+model/*.info
+model/*.json
+model/*.bin
+model/*.pt
+!model/README.md
+
+# Host run artifacts
+*.partial
+observations*.jsonl
+hardware_plan*.json
+hardware_result*.json
+/tmp/
+/out/
+/artifacts/
