@@ -19,9 +19,20 @@
 - Exported the final combined backbone/probe ONNX and verified ONNX Runtime probabilities on audited validation images: open 0.9870, closed 0.0133.
 - Added `python -m dinov3_classifier` support.
 - Added blind contact sheets, stable audit IDs and sidecars, audit coverage validation, audit merging, cached-embedding training, balanced loss, full-universe scoring, acquisition-stratified active sampling, split filtering, and validation-only threshold derivation.
-- Expanded tests from 10 to 29 unit/workflow tests.
+- Expanded tests from 10 to 46 unit/workflow tests, including idempotent owner overrides, artifact-bound sign-off gates, exact cohort validation, static workbench generation, and HTTP allowlisting.
 - Made data contracts fail closed: cache paths must match exactly, manifests cannot silently drop images, active score paths must align, audit coverage is mandatory, and date splits/threshold selection reject empty or single-class validation.
 - Added image-size provenance to embedding caches and probe checkpoints; ONNX export now rejects resolution mismatches, and sweep writes a machine-readable winner.
+- Corrected provenance: the sealed 444 reference was also GPT-mined and visually audited, not human-curated. Its role was external comparison, not infallible ground truth.
+- Added a mini computer vision workbench: responsive dataset-boundary and model-disagreement HTML, optimized assets, repeatable audit overlays, machine-readable case queues, and an HTTP allowlist.
+- Full-universe artifact comparison found 33 different predicted labels at deployment thresholds; all 33 received independent visual review.
+- In that disagreement slice, the reference-444 model matched the independent visual pass on 18 cases and the mined-839 model on 15. At each model's deployed threshold, the dataset boundary page found 20/20 agreement for the sealed 444 labels and 15/20 for the independent 839 boundary review; these are visual-review outcomes, not human ground truth.
+- Owner calibration established the business rule that any visible opening, including slightly open, half open, opening, or nearly closed, is `yes` because it remains a household security risk.
+- The owner reviewed 20 mined boundary cases and produced 12 label changes: 11 `no -> yes` and 1 `yes -> no`. `apply-overrides` now preserves append-only history, rejects source/output aliasing, and binds its new manifest to an explicit owner sign-off content ID.
+- Deterministic seed-42, calibration-sign-off-bound retraining: validation AP 0.9731, threshold 0.3895591199, precision 0.9236, recall 0.9779, F1 0.9500. This supersedes the earlier unbound corrected checkpoints.
+- Frozen 444 external evaluation reached AP 0.9984, precision 1.0000, recall 0.9700, and F1 0.9848 at the untouched validation threshold.
+- Full-universe comparison after deterministic retraining found 35 prediction disagreements. All 35 are a fresh pending review cohort; prior audit verdicts were deliberately not transferred by proximity or rank.
+- `preview-overrides` removes calibration-signing circularity by computing the corrected semantic digest before sign-off. Training rejects partial signatures. Score artifacts carry classifier/universe hashes; complete workbench queues carry a comparison identity and total disagreement count. Deployment requires a second sign-off bound to the exact classifier and completed, untruncated owner-review cohort.
+- A provisional ONNX was smoke-tested before the stricter final-cohort gate was added, but it is not the current deterministic classifier and must not be treated as final. Current export is intentionally blocked until the 35 new disagreements receive explicit owner review.
 
 ### 2026-08-04 - Initial implementation
 
@@ -39,6 +50,7 @@
 - Final visual audit requires GPT-5.6 SOL or an equivalently strong vision model. Weaker or non-visual models may implement and orchestrate the workflow but must delegate label judgment.
 - Audit must be blind. Showing proposed labels or score colors anchors the reviewer to the model's errors.
 - Every contact-sheet cell needs a stable ID and sidecar path mapping. Ambiguous thumbnails must be checked in the original image; unresolved cases need independent second review.
+- Strong vision still cannot define product policy. The workflow must ask the owner to calibrate corner-case semantics and inspect failure cases before declaring completion.
 
 ### Mining needs three acquisition strata
 

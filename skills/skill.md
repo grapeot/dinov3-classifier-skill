@@ -19,13 +19,15 @@ Turn "I have images and a question" into "I have a 22M-parameter classifier that
 5. A `deploy_prompt.md` file that tells a downstream agent how to load and run the ONNX, what input preprocessing to apply, and what the output means.
 6. All CLI steps reproducible from the skill's commands; no manual one-off scripts.
 7. Any pre-existing ground-truth dataset remains sealed until the classifier and operating threshold are frozen. It is an external test set, never mining or training input.
+8. Dataset boundaries and model disagreements are inspectable in a static mobile-friendly workbench, with machine-readable review queues.
+9. The task owner has explicitly confirmed both the business label definition and representative failure cases before deployment.
 
 ## Available Resources
 
 - **DINOv3 weights**: `facebook/dinov3-vits16-pretrain-lvd1689m` on HuggingFace (gated, requires license acceptance). ViT-S/16, ~22M params, 384-dim CLS token.
 - **Local LLM**: LM Studio with a vision-capable model (e.g., Qwen 3 VL). It may cheaply propose labels, but its labels are not authoritative.
 - **Strong visual auditor**: GPT-5.6 SOL or an equivalently capable vision model. A strong visual model is mandatory for final label audit. Non-visual or weaker models may implement code and orchestrate commands, but must delegate visual judgment.
-- **CLI**: `dinov3-classifier` with subcommands including `label`, `contact-sheet`, `merge-audits`, `embed`, `sample`, `train`, `score`, `evaluate`, `sweep`, and `export`.
+- **CLI**: `dinov3-classifier` with subcommands including `label`, `contact-sheet`, `merge-audits`, `embed`, `sample`, `train`, `score`, `evaluate`, `sweep`, `export`, `visualize-dataset`, `visualize-models`, and `serve-workbench`.
 - **Python package**: `src/dinov3_classifier/` — feature extraction, training, evaluation, labeling, contact sheet, export.
 
 ## Boundaries
@@ -182,7 +184,7 @@ Blind-audit the batch, merge it with prior audited labels, retrain, and repeat. 
 
 ### Validated case study
 
-The garage-door validation run used 121,467 unlabeled frames and never used the legacy 444 labels for mining, training, threshold selection, or stopping:
+The garage-door validation run used 121,467 unlabeled frames and never used the sealed 444 labels for mining, training, threshold selection, or stopping. Both the 444 and 839 datasets were GPT-mined and visually audited; "reference" describes experimental isolation, not human curation or infallible truth:
 
 - initial diversity/local-VLM pool: 295 images; strong blind audit found only 6 true positives;
 - balanced seed probe, round 1: 180 new positives among 192 audited candidates;
@@ -257,7 +259,99 @@ dinov3-classifier evaluate \
   --output ./models/external_evaluation/
 ```
 
-## Phase 3: Deployment
+## Phase 3: Visual Workbench
+
+Metrics alone hide label noise and directional model blind spots. Generate two inspectable pages after evaluation.
+
+### Dataset boundary page
+
+```bash
+dinov3-classifier visualize-dataset \
+  --dataset reference=./data/reference.jsonl \
+  --scores reference=./data/reference_model_scores.npz \
+  --threshold reference=0.5 \
+  --audit reference=./data/reference_audit.jsonl \
+  --dataset mined=./data/mined.jsonl \
+  --scores mined=./data/mined_model_scores.npz \
+  --threshold mined=0.4466304779 \
+  --audit mined=./data/mined_audit_round1.jsonl \
+  --audit mined=./data/mined_audit_round2.jsonl \
+  --count 20 \
+  --output ./data/workbench
+```
+
+For each dataset, this selects samples nearest that model's explicitly supplied decision threshold. Cross-dataset duplicate images are omitted. The page shows dataset label, probability, prediction, visual verdict, and audit reason. The machine-readable follow-up queue is written outside the static root at `workbench_private/dataset_cases.jsonl`.
+
+### Model disagreement page
+
+First score the same full embedding universe with both models, then compare:
+
+```bash
+dinov3-classifier visualize-models \
+  --model-scores old=./data/old_scores.npz \
+  --model-scores new=./data/new_scores.npz \
+  --threshold old=0.5 \
+  --threshold new=0.4466304779 \
+  --labels reference=./data/reference.jsonl \
+  --labels mined=./data/mined.jsonl \
+  --audit ./data/disagreement_audit_round1.jsonl \
+  --audit ./data/disagreement_audit_round2.jsonl \
+  --count 0 \
+  --output ./data/workbench
+```
+
+The score artifacts must contain identical ordered paths. The page evaluates the full universe but shows only different predicted labels, sorted by absolute probability gap. `--count 0` shows every disagreement. Audit each pending case before using model-win counts as evidence. `workbench_private/model_cases.jsonl` remains outside the served bundle for subsequent review.
+
+### Serve on desktop or phone
+
+```bash
+dinov3-classifier serve-workbench \
+  --directory ./data/workbench \
+  --host 0.0.0.0 \
+  --port 8765
+```
+
+The server defaults to localhost; bind `0.0.0.0` only when LAN access is intended. The HTTP allowlist serves the two HTML pages and optimized JPEG assets, but returns 404 for JSONL queues, score artifacts, and source manifests.
+
+### Human calibration gate (mandatory)
+
+Do not interpret excellent AP, a completed AI audit, or an empty low-negative sample as permission to skip the user. Before final deployment, pause and ask the task owner to inspect the workbench for two distinct decisions:
+
+1. **Business semantics**: confirm exactly what yes and no mean in corner cases. Examples include partially open, transitioning, occluded, low-visibility, or safety-relevant states. The correct policy cannot be inferred from pixels alone.
+2. **Label and failure quality**: inspect boundary cases and model disagreements for auto-label errors and directional blind spots. AI visual review is scalable but fallible.
+
+Record explicit corrections as JSONL and apply them reproducibly:
+
+```bash
+dinov3-classifier preview-overrides \
+  --manifest ./data/labels_audited.jsonl \
+  --overrides ./data/owner_overrides.jsonl
+```
+
+Put the emitted `dataset_sha256` in the calibration sign-off:
+
+```json
+{
+  "approved": true,
+  "reviewer": "task owner",
+  "reviewed_at": "2026-08-04",
+  "business_rule": "State the owner-approved yes/no rule here.",
+  "dataset_sha256": "SHA-256 of the sorted corrected image/label pairs"
+}
+```
+
+```bash
+dinov3-classifier apply-overrides \
+  --manifest ./data/labels_audited.jsonl \
+  --overrides ./data/owner_overrides.jsonl \
+  --source owner_business_review \
+  --signoff ./data/owner_signoff.json \
+  --output ./data/labels_owner_corrected.jsonl
+```
+
+Each override requires `image` and `label`, with an optional `reason`. The output preserves full label history, records owner provenance, binds every output row to the stable sign-off content ID, verifies the corrected dataset digest, and leaves the source manifest unchanged. Train the corrected manifest with the same `--signoff`; training rejects partial or mismatched signatures and carries the ID and dataset digest into probe metadata. Then repeat split -> train -> validation threshold -> full score -> workbench. If the new model surfaces a different boundary cohort, pause for owner review again rather than treating another AI pass as ground truth.
+
+## Phase 4: Deployment
 
 ### Export combined ONNX
 
@@ -266,19 +360,23 @@ dinov3-classifier export \
   --backbone ./models/dinov3-vits16 \
   --classifier ./models/classifier_validation.pt \
   --image-size 224x126 \
+  --review-queue ./data/model_cases_owner_reviewed.jsonl \
+  --model-name owner-corrected \
+  --signoff ./data/deployment_signoff.json \
   --output ./models/deployable.onnx \
   --threshold 0.4466304779 \
   --export-prompt
 ```
 
-This merges the frozen DINOv3 backbone and the linear probe into a single ONNX graph. The input is a raw image tensor (after resizing to the specified resolution), the output is the classification logits.
+Every final review-queue row must contain `owner_reviewed: true`. The deployment sign-off must contain the probe's `calibration_signoff_id`, the exact `classifier_sha256`, exact `review_queue_sha256`, and queue `comparison_id`, in addition to the common approval fields. Export verifies that the queue is the complete untruncated disagreement cohort generated from the named deployment classifier. The command then merges the frozen DINOv3 backbone and linear probe into one ONNX graph. The generated deployment prompt records preprocessing, labels, threshold, and the model's role as a fast pre-filter rather than a safety-critical decision-maker.
 
-The generated prompt file tells a downstream agent:
-- What the model detects
-- Input preprocessing (resize to WxH, normalize with ImageNet mean/std)
-- Output format (logits → softmax → threshold)
-- Confidence threshold (derived from the PR curve)
-- That this is a fast pre-filter, not a replacement for human judgment on safety-critical decisions
+The garage case demonstrated why this gate is required. The owner clarified that any visible opening, including a slightly or half-open door or one that is about to close, is `yes` because it remains a security risk. Twenty inspected mined-boundary cases produced 12 owner label changes (11 no-to-yes, 1 yes-to-no). After retraining:
+
+- deterministic sign-off-bound validation AP changed from 0.9767 to 0.9731, with F1 0.9500 and recall 0.9779 at the recalibrated threshold;
+- frozen external AP reached 0.9984, with precision 1.0000 and recall 0.9700;
+- deterministic retraining surfaced 35 full-universe prediction disagreements, which remained pending rather than inheriting verdicts from an earlier checkpoint's disagreement cohort.
+
+This is a reminder that AP is not the product definition. A small metric decrease can accompany a better safety operating point after semantics are corrected.
 
 ## Known Pitfalls
 
