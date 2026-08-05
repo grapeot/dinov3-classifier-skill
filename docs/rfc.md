@@ -20,6 +20,7 @@ frozen DINOv3 ViT-S/16 -> 384-dimensional CLS token -> linear probe
                  +-> dataset/model workbench and private review queues
                  +-> signed combined ONNX export
                  +-> split-safe embeddings/raw logits -> inspect/score optional CNN student candidate
+                 +-> path-free plan -> external hardware harness -> strict observation evaluation
 ```
 
 The agent manages sequencing and decision boundaries. The CLI handles deterministic transformations, validation, provenance tracking, and export verification. The task owner holds ultimate authority over positive and negative business definitions.
@@ -67,6 +68,14 @@ Student checkpoints also bind architecture, exact timm version, image dimensions
 `score-student` accepts either a checkpoint or a hash-bound ONNX candidate. It rejects duplicate manifest paths, missing selected images, unsupported preprocessing or dimensions, sidecar substitution, and graph hash drift. Rows retain manifest order. The versioned NPZ stores one raw logit and sigmoid probability per image, ordered paths and image hashes, candidate and manifest hashes, source provenance, preprocessing, split, and runtime. Its `paths`, `probs`, `classifier_sha256`, and ordered-path `universe_sha256` fields remain consumable by the existing workbench. Checkpoint and ONNX scores must pass parity before review.
 
 No CLI promotes a student to an approved deployment. The complete teacher-versus-student disagreement cohort still requires explicit owner verdicts and owner approval, and any later deployment export requires a separate gated design.
+
+### Target-neutral hardware validation layer
+
+`create-hardware-plan` accepts only a hash-bound ONNX candidate, its current ONNX `score-student` NPZ, an exact manifest split, a runtime artifact, safe target/runtime identifiers, and three numeric gates. It revalidates sidecar and score provenance, ordered unique paths, current image hashes, aligned finite logits/probabilities, sigmoid semantics, and both labels. The resulting schema-v1 plan replaces paths with sequential indices and image hashes, while retaining the exact score artifact digest. Its `plan_id` is the SHA-256 of canonical plan JSON before adding the ID.
+
+Runtime execution is deliberately out of process and target-neutral. Public examples under `examples/hardware/` implement the contract for ESP32-S3 / ESP-DL and RK3588 / RKNN without coupling either vendor SDK to the Python package. The first observation JSONL row is one exact run identity; every following row is one exact indexed image hash, finite raw logit, and positive inference latency. Unknown fields, non-standard JSON numbers, booleans used as numbers, identity drift, and any missing, extra, duplicate, or reordered row fail before output.
+
+`evaluate-hardware` strictly reloads the plan, verifies its canonical ID, re-hashes the candidate ONNX and runtime artifact, and validates the candidate sidecar again. It derives hardware sigmoid probabilities, AP, a fresh maximum-F1 threshold, source-threshold reference/hardware metrics, logit/probability parity, prediction agreement, and NumPy linear latency percentiles. The result binds the exact plan and observation files by SHA-256. AP is compared with `>=`; mean absolute probability error and p95 latency use `<=`. A valid failed gate writes a result and exits `1`; schema or integrity failures write no result. Passing and failing artifacts both remain path-free, omit labels and per-row outputs, and set `deployment_approved: false`.
 
 ### Visual workbench
 
@@ -133,10 +142,11 @@ Current system boundaries:
 
 - No backbone fine-tuning
 - No general object detection or segmentation
-- No real-time video serving or NPU conversion
+- No real-time video serving or universal NPU conversion layer
 - No browser-side manifest editing
 - Comparison restricted to exactly two models
 - No public real-backbone end-to-end integration test in CI
 - No approved student deployment export; candidate scoring feeds the existing disagreement workbench, but complete owner review and a separate approval-bound export remain mandatory
+- Hardware validation records measured compatibility but does not approve deployment or execute target/vendor commands
 
 Future extensions may include multi-crop feature averaging, a resumable active-learning loop orchestrator, support for comparing more than two models, browser-based review exports, gated student deployment, and hardware-specific deployment acceleration.

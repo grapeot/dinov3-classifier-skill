@@ -47,7 +47,11 @@ Automated and manual tests prioritize workflow contracts that can silently compr
 - Manifest duplicate/missing-path rejection and versioned score provenance
 - Direct-image checkpoint/ONNX Runtime scoring parity, plus real tagged MobileNetV4 raw-logit parity when `distillation` and `inference` extras are installed
 
-GitHub Actions executes the dependency-light synthetic suite on Python 3.11 for pushes to `master` and pull requests. Optional timm/ONNX Runtime integration tests skip when those extras are absent.
+`tests/test_hardware_validation.py` uses only synthetic files and a monkeypatched candidate sidecar loader. It covers CLI dispatch, deterministic path-free plans, passing and gate-failing results, exit `1` for valid gate failure, independent hardware threshold selection, artifact hash drift, exact observation coverage/order, unknown fields, bool/non-finite numbers, unsafe identifiers, stale image hashes, and malformed score/plan provenance. No ONNX Runtime, vendor SDK, target hardware, or private fixture is required.
+
+The ESP32-S3 example's Python tests cover deterministic letterboxing, strict plan and manifest identity, model-hash binding, fragmented serial framing, protocol rejection, and atomic transcript output. The RK3588 example's Python tests cover candidate/plan provenance, static Toolkit2 input shape, conversion cleanup, normalized NHWC packs, and direct path-free TSV metadata; its dependency-free CMake test covers latency summaries. None requires a vendor SDK or physical device.
+
+GitHub Actions executes the dependency-light synthetic suite on Python 3.11 plus the RK3588 dependency-free CMake/CTest target for pushes to `master` and pull requests. Optional timm/ONNX Runtime integration tests skip when those extras are absent.
 
 ## Private Integration Validation
 
@@ -72,7 +76,10 @@ The private distillation integration additionally verifies labeled-only and full
 - For capped distillation, verify that every recipe and student seed uses the same ordered selection digest and selection seed.
 - Inspect every frozen student with `inspect-student`, verify checkpoint/ONNX score parity, and generate the complete teacher-versus-student disagreement cohort before requesting owner approval.
 - Confirm student checkpoints and sidecars remain `artifact_role: candidate` and `deployment_approved: false`; no candidate export is an approved deployment.
+- Confirm hardware plan/result files contain no paths, labels, or per-row result data; both passing and failing results remain `deployment_approved: false`.
+- Treat `evaluate-hardware` exit `1` as a completed validation with failed gates, distinct from schema/integrity exceptions that write no result.
 - Compare quantized AP, score calibration, and the quantized validation threshold; do not reuse the float threshold automatically.
+- Run both example Python suites and the RK3588 dependency-free CMake/CTest target.
 
 ## Known Test Gaps
 

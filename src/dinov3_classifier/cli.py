@@ -678,6 +678,41 @@ def cmd_score_student(args):
     return 0
 
 
+def cmd_create_hardware_plan(args):
+    from .hardware_validation import create_hardware_plan
+
+    plan = create_hardware_plan(
+        candidate_onnx=args.candidate_onnx,
+        scores=args.scores,
+        manifest=args.manifest,
+        split=args.split,
+        runtime_artifact=args.runtime_artifact,
+        target=args.target,
+        runtime_name=args.runtime_name,
+        runtime_version=args.runtime_version,
+        min_average_precision=args.min_average_precision,
+        max_mean_absolute_probability_error=args.max_mean_absolute_probability_error,
+        max_latency_p95_ms=args.max_latency_p95_ms,
+        output=args.output,
+    )
+    print(json.dumps({"plan_id": plan["plan_id"]}, sort_keys=True))
+    return 0
+
+
+def cmd_evaluate_hardware(args):
+    from .hardware_validation import evaluate_hardware
+
+    result = evaluate_hardware(
+        plan=args.plan,
+        candidate_onnx=args.candidate_onnx,
+        runtime_artifact=args.runtime_artifact,
+        observations=args.observations,
+        output=args.output,
+    )
+    print(json.dumps({"plan_id": result["plan_id"], "status": result["status"]}, sort_keys=True))
+    return 0 if result["status"] == "pass" else 1
+
+
 def cmd_merge_audits(args):
     """Merge visual-audit files into a deduplicated training manifest."""
     from .data import (
@@ -1004,6 +1039,37 @@ def main(argv=None):
     )
     p_score_student.add_argument("--output", required=True, help="Versioned candidate score NPZ")
     p_score_student.set_defaults(func=cmd_score_student)
+
+    p_hardware_plan = sub.add_parser(
+        "create-hardware-plan",
+        help="Create a path-free validation plan for a target-specific hardware runtime",
+    )
+    p_hardware_plan.add_argument("--candidate-onnx", required=True)
+    p_hardware_plan.add_argument("--scores", required=True, help="Current score-student ONNX NPZ")
+    p_hardware_plan.add_argument("--manifest", required=True)
+    p_hardware_plan.add_argument("--split", required=True)
+    p_hardware_plan.add_argument("--runtime-artifact", required=True)
+    p_hardware_plan.add_argument("--target", required=True)
+    p_hardware_plan.add_argument("--runtime-name", required=True)
+    p_hardware_plan.add_argument("--runtime-version", required=True)
+    p_hardware_plan.add_argument("--min-average-precision", required=True, type=float)
+    p_hardware_plan.add_argument(
+        "--max-mean-absolute-probability-error", required=True, type=float
+    )
+    p_hardware_plan.add_argument("--max-latency-p95-ms", required=True, type=float)
+    p_hardware_plan.add_argument("--output", required=True)
+    p_hardware_plan.set_defaults(func=cmd_create_hardware_plan)
+
+    p_hardware_evaluate = sub.add_parser(
+        "evaluate-hardware",
+        help="Evaluate strict target observations without executing a vendor runtime",
+    )
+    p_hardware_evaluate.add_argument("--plan", required=True)
+    p_hardware_evaluate.add_argument("--candidate-onnx", required=True)
+    p_hardware_evaluate.add_argument("--runtime-artifact", required=True)
+    p_hardware_evaluate.add_argument("--observations", required=True)
+    p_hardware_evaluate.add_argument("--output", required=True)
+    p_hardware_evaluate.set_defaults(func=cmd_evaluate_hardware)
 
     p_merge = sub.add_parser("merge-audits", help="Merge visual-audit JSONL files into a training manifest")
     p_merge.add_argument("--base", default=None, help="Previously audited manifest to retain")

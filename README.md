@@ -85,6 +85,8 @@ LM Studio provides an optional local adapter for generating inexpensive candidat
 - Owner override management, calibration sign-offs, deployment sign-offs, and artifact-bound ONNX export
 - Optional split-safe DINO-to-CNN distillation with deterministic capped teacher-universe sampling
 - Student candidate inspection, unapproved candidate ONNX export, and direct checkpoint/ONNX manifest scoring
+- Target-neutral hardware plans and strict observation evaluation without vendor SDK dependencies
+- Public bootstrap harnesses for [ESP32-S3 / ESP-DL](examples/hardware/esp32s3_espdl/) and [RK3588 / RKNN](examples/hardware/rk3588_rknn/)
 
 The CLI primitives are orchestrated step by step by the agent workflow. Run `dinov3-classifier --help` to list available subcommands. See [`skills/skill.md`](skills/skill.md) for the full execution guide.
 
@@ -102,11 +104,17 @@ The workflow was validated on a private garage-door dataset through deterministi
 
 Candidate export is not deployment approval. A student must still be scored over the complete review universe, compared against the reviewed teacher, pass complete disagreement review, and receive explicit task-owner approval. This repository does not provide an approved student deployment export.
 
+### Hardware validation boundary
+
+`create-hardware-plan` validates a current ONNX `score-student` NPZ, sidecar, manifest selection, image contents, runtime artifact, and acceptance gates. It writes a deterministic path-free plan containing indexed image hashes, binary labels, and reference logits. A separate target-specific harness executes the identified runtime and returns the exact run-header plus observation JSONL contract documented by `skills/skill.md`; the CLI never accepts an arbitrary runner command. This repository includes bootstrap harnesses for ESP32-S3 / ESP-DL and RK3588 / RKNN under `examples/hardware/`, while vendor SDK installation and generated artifacts remain external.
+
+`evaluate-hardware --plan ... --candidate-onnx ... --runtime-artifact ... --observations ... --output ...` re-hashes both artifacts, rejects incomplete or reordered observations, derives a fresh maximum-F1 threshold from hardware logits, reports fixed-source-threshold parity and linear-percentile latency, and evaluates the declared AP, mean probability error, and p95 latency gates inclusively. Integrity errors write no result. A valid passing result exits `0`; a valid gate failure writes `status: fail` and exits `1`. Plans and results always retain `deployment_approved: false` and contain no source paths or per-row result data.
+
 Current limitations include:
 
 - No backbone fine-tuning
 - No single-command autonomous mining loop
-- No real-time video streaming server or NPU-specific export pipeline
+- No real-time video streaming server or universal vendor-neutral NPU export pipeline
 - No browser-based manifest editing
 - Workbench model comparisons are limited to two models
 - No public image test fixture that runs the full backbone end to end in continuous integration

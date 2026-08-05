@@ -2,6 +2,15 @@
 
 ## Changelog
 
+### 2026-08-05 - Target-neutral hardware validation contract
+
+- Added `create-hardware-plan`, which validates current ONNX candidate scores, all candidate/source/manifest provenance, exact selected path order, current image hashes, sigmoid alignment, binary coverage, safe runtime identities, and finite gates before atomically writing a deterministic path-free plan.
+- Added `evaluate-hardware`, which accepts only closed-schema hash-bound observation JSONL, re-hashes candidate/runtime artifacts, selects a fresh hardware maximum-F1 threshold, reports source-threshold parity and linear latency percentiles, and evaluates AP, mean probability error, and p95 latency gates inclusively.
+- Valid gate failures now write `status: fail` and return exit `1`; integrity failures write no result. Plans and results remain unapproved and never include paths, labels, or per-row result outputs.
+- Added dependency-light synthetic coverage without ONNX Runtime, vendor SDKs, hardware, or private fixtures.
+- Added public bootstrap harnesses for ESP32-S3 / ESP-DL and RK3588 / RKNN. Both consume the path-free plan contract, emit validator-only JSONL separately from diagnostics, and keep generated models, SDKs, private paths, and raw hardware output outside git.
+- The ESP harness validates canonical plan identity, manifest ordering/content, flashed model SHA-256, RGB letterbox preprocessing, serial checksums, and atomic output. The RKNN harness validates candidate/manifest provenance, emits a normalized NHWC pack plus direct TSV row metadata, passes the static candidate shape to Toolkit2, and separates measured observations from optional sustained-run telemetry.
+
 ### 2026-08-04 - Audited mining loop reproduced from unlabeled data
 
 - Sealed the legacy 444-image ground-truth manifest until final external evaluation.

@@ -19,3 +19,8 @@ jobs:
       - run: uv venv
       - run: uv pip install -e '.[dev]'
       - run: uv run pytest -q
+      - name: Test dependency-free RKNN C++ utilities
+        run: |
+          cmake -S examples/hardware/rk3588_rknn -B examples/hardware/rk3588_rknn/build -DRKNN_BUILD_RUNNER=OFF
+          cmake --build examples/hardware/rk3588_rknn/build
+          ctest --test-dir examples/hardware/rk3588_rknn/build --output-on-failure
