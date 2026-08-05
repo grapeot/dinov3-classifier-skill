@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -114,19 +116,37 @@ def cmd_extract(args):
 
 def cmd_train(args):
     from .training import train_torch_probe, LinearProbe
-    from .data import load_manifest
+    from .data import load_manifest, load_owner_signoff, manifest_semantic_sha256
     records = load_manifest(args.manifest)
     features, valid_records = load_manifest_features(records, args.features, args.embeddings, split=args.split)
+    seed = getattr(args, "seed", 42)
 
     if args.dual_head:
         labels_black = np.array([1 if r.get("label_black") == "yes" else 0 for r in valid_records])
         labels_white = np.array([1 if r.get("label_white") == "yes" else 0 for r in valid_records])
-        probe = train_torch_probe(features, [labels_black, labels_white], in_dim=features.shape[1], balanced=args.balanced)
+        probe = train_torch_probe(features, [labels_black, labels_white], in_dim=features.shape[1], balanced=args.balanced, seed=seed)
     else:
         labels = np.array([1 if r.get("label") == "yes" else 0 for r in valid_records])
-        probe = train_torch_probe(features, labels, in_dim=features.shape[1], balanced=args.balanced)
+        probe = train_torch_probe(features, labels, in_dim=features.shape[1], balanced=args.balanced, seed=seed)
 
     metadata = {}
+    record_signoff_ids = [record.get("owner_signoff_id") for record in records]
+    signoff_ids = {value for value in record_signoff_ids if value}
+    if len(signoff_ids) > 1:
+        raise ValueError("manifest contains multiple owner sign-off IDs")
+    signoff_path = getattr(args, "signoff", None)
+    if signoff_ids:
+        if any(not value for value in record_signoff_ids) or not signoff_path:
+            raise ValueError("signed training requires every manifest row and --signoff")
+        signoff = load_owner_signoff(signoff_path)
+        signoff_id = signoff_ids.pop()
+        dataset_digest = manifest_semantic_sha256(records)
+        if signoff_id != signoff["signoff_id"] or signoff.get("dataset_sha256") != dataset_digest:
+            raise ValueError("manifest does not match the supplied owner calibration sign-off")
+        metadata["owner_signoff_id"] = signoff_id
+        metadata["dataset_sha256"] = dataset_digest
+    elif signoff_path:
+        raise ValueError("unsigned manifest cannot be trained with an owner sign-off")
     if args.embeddings:
         cache = np.load(args.embeddings, allow_pickle=True)
         cached_size = str(cache["image_size"].item()) if "image_size" in cache.files else None
@@ -262,18 +282,57 @@ def cmd_sweep(args):
 
 
 def cmd_export(args):
-    from transformers import AutoModel
+    from .data import file_sha256, load_manifest, load_owner_signoff
     from .training import LinearProbe
     from .export import export_onnx, export_deploy_prompt
+    from transformers import AutoModel
 
-    backbone = AutoModel.from_pretrained(args.backbone)
+    signoff = load_owner_signoff(args.signoff)
     probe = LinearProbe.load(args.classifier)
+    calibration_id = signoff.get("calibration_signoff_id")
+    if not calibration_id or probe.metadata.get("owner_signoff_id") != calibration_id:
+        raise ValueError("classifier is not bound to the deployment sign-off's calibration")
+    if signoff.get("classifier_sha256") != file_sha256(args.classifier):
+        raise ValueError("deployment sign-off does not match the classifier artifact")
+    if signoff.get("review_queue_sha256") != file_sha256(args.review_queue):
+        raise ValueError("deployment sign-off does not match the owner review queue")
+    queue = load_manifest(args.review_queue)
+    if not queue or any(record.get("owner_reviewed") is not True for record in queue):
+        raise ValueError("every deployment review case requires owner_reviewed=true")
+    comparison_ids = {record.get("comparison_id") for record in queue}
+    totals = {record.get("total_disagreements") for record in queue}
+    if len(comparison_ids) != 1 or None in comparison_ids or totals != {len(queue)}:
+        raise ValueError("review queue must be one complete model-comparison cohort")
+    if any(record.get("comparison_complete") is not True for record in queue):
+        raise ValueError("truncated model-comparison queues cannot be deployed")
+    images = [record.get("image") for record in queue]
+    if any(not isinstance(image, str) or not image for image in images) or len(images) != len(set(images)):
+        raise ValueError("review queue requires unique non-empty cohort images")
+    cohort_payload = [{"image": record["image"], "models": record.get("models")} for record in queue]
+    cohort_digest = hashlib.sha256(
+        json.dumps(cohort_payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    if {record.get("cohort_sha256") for record in queue} != {cohort_digest}:
+        raise ValueError("review queue members do not match the complete disagreement cohort")
+    universe_values = {
+        value
+        for record in queue
+        for value in record.get("universe_sha256", {}).values()
+    }
+    if len(universe_values) != 1 or None in universe_values:
+        raise ValueError("review queue models must share one identified embedding universe")
+    classifier_digest = file_sha256(args.classifier)
+    if any(record.get("classifier_sha256", {}).get(args.model_name) != classifier_digest for record in queue):
+        raise ValueError("review queue was not generated by the deployment classifier")
+    if signoff.get("comparison_id") != next(iter(comparison_ids)):
+        raise ValueError("deployment sign-off does not match the model comparison")
     image_size = parse_image_size(args.image_size)
     expected_size = probe.metadata.get("image_size")
     requested_size = canonical_image_size(image_size)
     if expected_size and expected_size != requested_size:
         raise ValueError(f"classifier was trained at {expected_size}, cannot export at {requested_size}")
 
+    backbone = AutoModel.from_pretrained(args.backbone)
     onnx_path = export_onnx(backbone, probe, image_size, args.output)
     print(f"Exported ONNX to {onnx_path}")
 
@@ -424,6 +483,7 @@ def cmd_sample(args):
 
 def cmd_score(args):
     """Score cached embeddings with a trained probe."""
+    from .data import file_sha256
     from .sampling import score_with_classifier
     from .training import LinearProbe
 
@@ -433,7 +493,13 @@ def cmd_score(args):
     probs = score_with_classifier(data["features"], probe, batch_size=args.batch_size)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(output, probs=probs, paths=data["paths"])
+    np.savez(
+        output,
+        probs=probs,
+        paths=data["paths"],
+        classifier_sha256=file_sha256(args.classifier),
+        universe_sha256=file_sha256(args.embeddings),
+    )
     print(f"Scored {len(probs)} embeddings -> {output}")
     return 0
 
@@ -465,6 +531,83 @@ def cmd_merge_audits(args):
     save_manifest(records, args.output)
     labels = {label: sum(record["label"] == label for record in records) for label in ("yes", "no", "uncertain")}
     print(f"Merged {len(records)} audited images -> {args.output} ({labels})")
+    return 0
+
+
+def cmd_apply_overrides(args):
+    from .data import apply_label_overrides, load_manifest, load_owner_signoff, manifest_semantic_sha256, save_manifest
+
+    input_path = Path(args.manifest)
+    output_path = Path(args.output)
+    same_file = input_path.resolve() == output_path.resolve()
+    if input_path.exists() and output_path.exists():
+        same_file = same_file or os.path.samefile(input_path, output_path)
+    if same_file:
+        raise ValueError("override output must not overwrite the source manifest")
+    signoff = load_owner_signoff(args.signoff)
+
+    records, changed = apply_label_overrides(
+        load_manifest(args.manifest),
+        load_manifest(args.overrides),
+        source=args.source,
+        signoff_id=signoff["signoff_id"],
+    )
+    if signoff.get("dataset_sha256") != manifest_semantic_sha256(records):
+        raise ValueError("owner sign-off does not match the corrected dataset")
+    save_manifest(records, args.output)
+    print(f"Applied {changed} label changes from {args.overrides} -> {args.output}; signoff_id={signoff['signoff_id']}")
+    return 0
+
+
+def cmd_preview_overrides(args):
+    from .data import apply_label_overrides, load_manifest, manifest_semantic_sha256
+
+    records, changed = apply_label_overrides(
+        load_manifest(args.manifest),
+        load_manifest(args.overrides),
+        source=args.source,
+        signoff_id="preview",
+    )
+    print(json.dumps({"dataset_sha256": manifest_semantic_sha256(records), "label_changes": changed}))
+    return 0
+
+
+def cmd_visualize_dataset(args):
+    from .workbench import generate_dataset_workbench, parse_named_multi_specs, parse_named_specs
+
+    target = generate_dataset_workbench(
+        datasets=parse_named_specs(args.dataset),
+        scores=parse_named_specs(args.scores),
+        audits=parse_named_multi_specs(args.audit),
+        thresholds=parse_named_specs(args.threshold, float),
+        output_dir=args.output,
+        count=args.count,
+        title=args.title,
+    )
+    print(f"Generated dataset workbench: {target}")
+    return 0
+
+
+def cmd_visualize_models(args):
+    from .workbench import generate_model_workbench, parse_named_specs
+
+    target = generate_model_workbench(
+        models=parse_named_specs(args.model_scores),
+        labels=parse_named_specs(args.labels),
+        audit_paths=args.audit,
+        thresholds=parse_named_specs(args.threshold, float),
+        output_dir=args.output,
+        count=args.count,
+        title=args.title,
+    )
+    print(f"Generated model workbench: {target}")
+    return 0
+
+
+def cmd_serve_workbench(args):
+    from .workbench import serve_workbench
+
+    serve_workbench(args.directory, args.host, args.port)
     return 0
 
 
@@ -511,6 +654,8 @@ def main():
     p_tr.add_argument("--split", default=None, help="Only train records with this split value")
     p_tr.add_argument("--dual-head", action="store_true")
     p_tr.add_argument("--balanced", action="store_true", help="Balance BCE loss for rare positive labels")
+    p_tr.add_argument("--signoff", default=None, help="Calibration sign-off required for signed manifests")
+    p_tr.add_argument("--seed", type=int, default=42)
     p_tr.set_defaults(func=cmd_train)
 
     p_ev = sub.add_parser("evaluate", help="Evaluate and draw PR curves")
@@ -540,6 +685,9 @@ def main():
     p_ex.add_argument("--output", required=True)
     p_ex.add_argument("--labels", default=None)
     p_ex.add_argument("--threshold", type=float, default=0.5)
+    p_ex.add_argument("--signoff", required=True, help="Deployment sign-off bound to calibration, classifier, and review queue")
+    p_ex.add_argument("--review-queue", required=True, help="Completed owner-reviewed final model queue")
+    p_ex.add_argument("--model-name", required=True, help="Compared-model name for the deployment classifier")
     p_ex.add_argument("--export-prompt", action="store_true")
     p_ex.set_defaults(func=cmd_export)
 
@@ -598,6 +746,46 @@ def main():
     p_merge.add_argument("--output", required=True)
     p_merge.add_argument("--allow-uncertain", action="store_true")
     p_merge.set_defaults(func=cmd_merge_audits)
+
+    p_override = sub.add_parser("apply-overrides", help="Apply owner-reviewed labels with provenance")
+    p_override.add_argument("--manifest", required=True)
+    p_override.add_argument("--overrides", required=True)
+    p_override.add_argument("--source", default="owner_review")
+    p_override.add_argument("--signoff", required=True, help="Owner-approved business-rule JSON")
+    p_override.add_argument("--output", required=True)
+    p_override.set_defaults(func=cmd_apply_overrides)
+
+    p_preview = sub.add_parser("preview-overrides", help="Compute corrected dataset digest before owner sign-off")
+    p_preview.add_argument("--manifest", required=True)
+    p_preview.add_argument("--overrides", required=True)
+    p_preview.add_argument("--source", default="owner_review")
+    p_preview.set_defaults(func=cmd_preview_overrides)
+
+    p_vd = sub.add_parser("visualize-dataset", help="Build a static dataset-boundary review workbench")
+    p_vd.add_argument("--dataset", action="append", required=True, metavar="NAME=MANIFEST")
+    p_vd.add_argument("--scores", action="append", required=True, metavar="NAME=SCORES_NPZ")
+    p_vd.add_argument("--audit", action="append", default=[], metavar="NAME=AUDIT_JSONL")
+    p_vd.add_argument("--threshold", action="append", required=True, metavar="NAME=FLOAT")
+    p_vd.add_argument("--count", type=int, default=20)
+    p_vd.add_argument("--title", default="Dataset boundary review")
+    p_vd.add_argument("--output", required=True, help="Static workbench output directory")
+    p_vd.set_defaults(func=cmd_visualize_dataset)
+
+    p_vm = sub.add_parser("visualize-models", help="Build a static model-disagreement workbench")
+    p_vm.add_argument("--model-scores", action="append", required=True, metavar="NAME=SCORES_NPZ")
+    p_vm.add_argument("--labels", action="append", default=[], metavar="NAME=MANIFEST")
+    p_vm.add_argument("--audit", action="append", default=[], help="Independent visual-audit JSONL; repeatable")
+    p_vm.add_argument("--threshold", action="append", required=True, metavar="NAME=FLOAT")
+    p_vm.add_argument("--count", type=int, default=0, help="Maximum disagreements to show; 0 shows all")
+    p_vm.add_argument("--title", default="Model disagreement review")
+    p_vm.add_argument("--output", required=True, help="Static workbench output directory")
+    p_vm.set_defaults(func=cmd_visualize_models)
+
+    p_serve = sub.add_parser("serve-workbench", help="Serve a static workbench over HTTP")
+    p_serve.add_argument("--directory", required=True)
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.set_defaults(func=cmd_serve_workbench)
 
     args = parser.parse_args()
     return args.func(args)

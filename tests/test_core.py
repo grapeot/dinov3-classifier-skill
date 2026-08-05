@@ -294,3 +294,201 @@ def test_validate_audit_coverage_rejects_missing_id(tmp_path):
     audit.write_text(json.dumps({"audit_id": "A1", "image": "a.jpg", "label": "yes"}) + "\n")
     with pytest.raises(ValueError, match="missing=.*A2"):
         validate_audit_coverage([audit], [expected])
+
+
+def test_apply_label_overrides_preserves_provenance():
+    from dinov3_classifier.data import apply_label_overrides
+
+    records, changed = apply_label_overrides(
+        [{"image": "a.jpg", "label": "no"}, {"image": "b.jpg", "label": "yes"}],
+        [{"image": "a.jpg", "label": "yes", "reason": "owner confirmed partial opening"}],
+        signoff_id="signed",
+    )
+    assert changed == 1
+    assert records[0] == {
+        "image": "a.jpg",
+        "label": "yes",
+        "previous_label": "no",
+        "previous_label_source": None,
+        "label_history": [{"label": "no", "label_source": None, "override_reason": None, "owner_signoff_id": None}],
+        "label_source": "owner_review",
+        "override_reason": "owner confirmed partial opening",
+        "owner_signoff_history": [],
+        "owner_signoff_id": "signed",
+    }
+    assert records[1]["owner_signoff_id"] == "signed"
+    assert records[1]["owner_signoff_history"] == []
+
+
+def test_apply_label_overrides_is_idempotent_and_source_is_authoritative():
+    from dinov3_classifier.data import apply_label_overrides
+
+    original = [{"image": "a.jpg", "label": "no", "label_source": "visual_audit"}]
+    overrides = [{"image": "a.jpg", "label": "yes", "label_source": "forged"}]
+    first, changed = apply_label_overrides(original, overrides, source="owner_review", signoff_id="signed")
+    second, repeated_changed = apply_label_overrides(first, overrides, source="owner_review", signoff_id="signed")
+
+    assert changed == 1
+    assert repeated_changed == 0
+    assert second == first
+    assert second[0]["label_source"] == "owner_review"
+    assert second[0]["previous_label"] == "no"
+
+
+@pytest.mark.parametrize("image", [None, "", "   "])
+def test_apply_label_overrides_rejects_missing_image(image):
+    from dinov3_classifier.data import apply_label_overrides
+
+    with pytest.raises(ValueError, match="non-empty image paths"):
+        apply_label_overrides([{"image": image, "label": "no"}], [], signoff_id="signed")
+
+
+def test_load_owner_signoff_has_stable_content_id(tmp_path):
+    import json
+    from dinov3_classifier.data import load_owner_signoff
+
+    path = tmp_path / "signoff.json"
+    path.write_text(json.dumps({
+        "approved": True,
+        "reviewer": "owner",
+        "business_rule": "Any visible opening is yes.",
+        "reviewed_at": "2026-08-04",
+    }))
+    first = load_owner_signoff(path)
+    second = load_owner_signoff(path)
+    assert first["signoff_id"] == second["signoff_id"]
+
+
+def test_apply_overrides_cli_rejects_source_overwrite(tmp_path):
+    from argparse import Namespace
+    from dinov3_classifier.cli import cmd_apply_overrides
+
+    manifest = tmp_path / "manifest.jsonl"
+    args = Namespace(
+        manifest=str(manifest),
+        overrides=str(tmp_path / "overrides.jsonl"),
+        source="owner_review",
+        signoff=str(tmp_path / "signoff.json"),
+        output=str(manifest),
+    )
+    with pytest.raises(ValueError, match="must not overwrite"):
+        cmd_apply_overrides(args)
+
+
+def test_apply_overrides_cli_rejects_hardlink_alias(tmp_path):
+    import os
+    from argparse import Namespace
+    from dinov3_classifier.cli import cmd_apply_overrides
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text('{"image":"a.jpg","label":"no"}\n')
+    alias = tmp_path / "alias.jsonl"
+    os.link(manifest, alias)
+    args = Namespace(
+        manifest=str(manifest),
+        overrides=str(tmp_path / "overrides.jsonl"),
+        source="owner_review",
+        signoff=str(tmp_path / "signoff.json"),
+        output=str(alias),
+    )
+    with pytest.raises(ValueError, match="must not overwrite"):
+        cmd_apply_overrides(args)
+
+
+def test_export_rejects_classifier_without_matching_signoff(tmp_path):
+    import json
+    from argparse import Namespace
+    from dinov3_classifier.cli import cmd_export
+    from dinov3_classifier.training import LinearProbe
+
+    signoff = tmp_path / "signoff.json"
+    signoff.write_text(json.dumps({
+        "approved": True,
+        "reviewer": "owner",
+        "business_rule": "Any visible opening is yes.",
+        "reviewed_at": "2026-08-04",
+    }))
+    classifier = tmp_path / "probe.pt"
+    LinearProbe(2).save(str(classifier), metadata={"image_size": "224x126"})
+    args = Namespace(
+        signoff=str(signoff),
+        classifier=str(classifier),
+        image_size="224x126",
+        backbone="unused",
+        output=str(tmp_path / "model.onnx"),
+        export_prompt=False,
+    )
+    with pytest.raises(ValueError, match="not bound"):
+        cmd_export(args)
+
+
+def test_train_rejects_partially_signed_manifest(tmp_path):
+    import json
+    from argparse import Namespace
+    import numpy as np
+    from dinov3_classifier.cli import cmd_train
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(
+        json.dumps({"image": "a.jpg", "label": "yes", "owner_signoff_id": "signed"}) + "\n" +
+        json.dumps({"image": "b.jpg", "label": "no"}) + "\n"
+    )
+    features = tmp_path / "features.npz"
+    np.savez(features, features=np.ones((2, 2), dtype=np.float32), indices=np.array([0, 1]))
+    args = Namespace(
+        manifest=str(manifest),
+        features=str(features),
+        embeddings=None,
+        split=None,
+        dual_head=False,
+        balanced=False,
+        image_size="224x126",
+        output=str(tmp_path / "probe.pt"),
+        signoff=str(tmp_path / "signoff.json"),
+        seed=42,
+    )
+    with pytest.raises(ValueError, match="every manifest row"):
+        cmd_train(args)
+
+
+def test_export_rejects_truncated_review_cohort(tmp_path):
+    import json
+    from argparse import Namespace
+    from dinov3_classifier.cli import cmd_export
+    from dinov3_classifier.data import file_sha256
+    from dinov3_classifier.training import LinearProbe
+
+    classifier = tmp_path / "probe.pt"
+    LinearProbe(2).save(str(classifier), metadata={"image_size": "224x126", "owner_signoff_id": "calibration"})
+    queue = tmp_path / "queue.jsonl"
+    queue.write_text(json.dumps({
+        "image": "a.jpg",
+        "owner_reviewed": True,
+        "comparison_id": "comparison",
+        "comparison_complete": True,
+        "total_disagreements": 2,
+        "classifier_sha256": {"candidate": file_sha256(classifier)},
+    }) + "\n")
+    signoff = tmp_path / "deployment.json"
+    signoff.write_text(json.dumps({
+        "approved": True,
+        "reviewer": "owner",
+        "business_rule": "Any visible opening is yes.",
+        "reviewed_at": "2026-08-04",
+        "calibration_signoff_id": "calibration",
+        "classifier_sha256": file_sha256(classifier),
+        "review_queue_sha256": file_sha256(queue),
+        "comparison_id": "comparison",
+    }))
+    args = Namespace(
+        signoff=str(signoff),
+        classifier=str(classifier),
+        review_queue=str(queue),
+        model_name="candidate",
+        image_size="224x126",
+        backbone="unused",
+        output=str(tmp_path / "model.onnx"),
+        export_prompt=False,
+    )
+    with pytest.raises(ValueError, match="complete model-comparison cohort"):
+        cmd_export(args)
