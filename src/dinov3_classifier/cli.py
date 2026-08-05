@@ -548,6 +548,9 @@ def cmd_score(args):
     from .training import LinearProbe
 
     data = np.load(args.embeddings, allow_pickle=True)
+    ordered_paths = [str(path) for path in data["paths"]]
+    if len(ordered_paths) != len(set(ordered_paths)):
+        raise ValueError("embedding cache contains duplicate image paths")
     probe = LinearProbe.load(args.classifier)
     validate_embedding_provenance(probe, args.embeddings, args.image_size)
     probs = score_with_classifier(data["features"], probe, batch_size=args.batch_size)
@@ -558,7 +561,13 @@ def cmd_score(args):
         probs=probs,
         paths=data["paths"],
         classifier_sha256=file_sha256(args.classifier),
-        universe_sha256=file_sha256(args.embeddings),
+        universe_sha256=hashlib.sha256(
+            json.dumps(ordered_paths, separators=(",", ":")).encode()
+        ).hexdigest(),
+        ordered_paths_sha256=hashlib.sha256(
+            json.dumps(ordered_paths, separators=(",", ":")).encode()
+        ).hexdigest(),
+        source_embeddings_sha256=file_sha256(args.embeddings),
     )
     print(f"Scored {len(probs)} embeddings -> {output}")
     return 0
@@ -613,6 +622,59 @@ def cmd_distill(args):
         selection_seed=args.selection_seed,
     )
     print(json.dumps({key: summary[key] for key in ("best_epoch", "best_validation")}, sort_keys=True))
+    return 0
+
+
+def cmd_inspect_student(args):
+    from .distillation import inspect_student_candidate
+
+    report = inspect_student_candidate(args.checkpoint)
+    rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.output:
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered, encoding="utf-8")
+    else:
+        print(rendered, end="")
+    return 0
+
+
+def cmd_export_student_candidate(args):
+    from .distillation import export_student_onnx
+
+    output = Path(args.output)
+    if output.suffix.lower() != ".onnx":
+        raise ValueError("student candidate export output must use the .onnx suffix")
+    exported = export_student_onnx(args.checkpoint, output)
+    print(
+        json.dumps(
+            {
+                "artifact_role": "candidate",
+                "deployment_approved": False,
+                "onnx": str(exported),
+                "sidecar": str(exported.with_suffix(exported.suffix + ".json")),
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def cmd_score_student(args):
+    from .distillation import score_student_candidate
+
+    candidate_path = args.checkpoint or args.onnx
+    candidate_format = "checkpoint" if args.checkpoint else "onnx"
+    summary = score_student_candidate(
+        candidate_path,
+        args.manifest,
+        args.output,
+        candidate_format=candidate_format,
+        split=args.split,
+        batch_size=args.batch_size,
+        device_name=args.device,
+    )
+    print(json.dumps(summary, sort_keys=True))
     return 0
 
 
@@ -723,7 +785,7 @@ def cmd_serve_workbench(args):
     return 0
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(prog="dinov3-classifier", description="Build lightweight vision classifiers from unlabeled data")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -907,6 +969,42 @@ def main():
     )
     p_distill.set_defaults(func=cmd_distill)
 
+    p_inspect_student = sub.add_parser(
+        "inspect-student",
+        help="Validate a student candidate checkpoint and emit metadata JSON without reading images",
+    )
+    p_inspect_student.add_argument("--checkpoint", required=True)
+    p_inspect_student.add_argument(
+        "--output", default=None, help="Write JSON to this file instead of stdout"
+    )
+    p_inspect_student.set_defaults(func=cmd_inspect_student)
+
+    p_export_student = sub.add_parser(
+        "export-student-candidate",
+        help="Export an unapproved student candidate ONNX plus hash-bound sidecar; this is not deployment approval",
+    )
+    p_export_student.add_argument("--checkpoint", required=True)
+    p_export_student.add_argument(
+        "--output", required=True, help="Candidate .onnx output; does not create an approved deployment"
+    )
+    p_export_student.set_defaults(func=cmd_export_student_candidate)
+
+    p_score_student = sub.add_parser(
+        "score-student",
+        help="Score manifest images with an unapproved student checkpoint or candidate ONNX",
+    )
+    p_score_student_source = p_score_student.add_mutually_exclusive_group(required=True)
+    p_score_student_source.add_argument("--checkpoint", help="Validated student_candidate.pt")
+    p_score_student_source.add_argument("--onnx", help="Candidate ONNX with adjacent .onnx.json sidecar")
+    p_score_student.add_argument("--manifest", required=True, help="JSONL image manifest")
+    p_score_student.add_argument("--split", default=None, help="Only score rows with this split value")
+    p_score_student.add_argument("--batch-size", type=int, default=32)
+    p_score_student.add_argument(
+        "--device", default="auto", choices=["auto", "cpu", "cuda", "mps"]
+    )
+    p_score_student.add_argument("--output", required=True, help="Versioned candidate score NPZ")
+    p_score_student.set_defaults(func=cmd_score_student)
+
     p_merge = sub.add_parser("merge-audits", help="Merge visual-audit JSONL files into a training manifest")
     p_merge.add_argument("--base", default=None, help="Previously audited manifest to retain")
     p_merge.add_argument("--inputs", nargs="+", required=True)
@@ -956,7 +1054,7 @@ def main():
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.set_defaults(func=cmd_serve_workbench)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return args.func(args)
 
 

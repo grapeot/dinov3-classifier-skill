@@ -411,12 +411,280 @@ class TinyBackbone(nn.Module):
         return self.conv(images).mean(dim=(2, 3))
 
 
-def test_one_epoch_training_excludes_projector_from_deployment(tmp_path, monkeypatch):
+def _candidate_payload(distillation, model, timm_version: str, image_size=(16, 32)):
+    return {
+        "schema_version": distillation.STUDENT_CHECKPOINT_SCHEMA,
+        "artifact_role": "candidate",
+        "deployment_approved": False,
+        "architecture": "tiny",
+        "teacher_dim": 2,
+        "student_feature_dim": model.feature_dim,
+        "image_size_hw": image_size,
+        "teacher_artifact_sha256": "a" * 64,
+        "manifest_sha256": "b" * 64,
+        "seed": 42,
+        "teacher_selection": {"mode": "all", "selected_rows": 2},
+        "timm_version": timm_version,
+        "pretrained": False,
+        "labels": {"negative": "no", "positive": "yes"},
+        "preprocessing": distillation.STUDENT_PREPROCESSING,
+        "validation_operating_point": {"threshold": 0.5},
+        "training_config": {"epochs_requested": 1},
+        "state_dict": distillation._candidate_state_dict(model),
+    }
+
+
+def test_student_cli_parser_and_dispatch(monkeypatch):
+    from dinov3_classifier import cli
+
+    calls = []
+
+    def fake_command(args):
+        calls.append((args.command, vars(args)))
+        return 17
+
+    monkeypatch.setattr(cli, "cmd_inspect_student", fake_command)
+    assert cli.main(["inspect-student", "--checkpoint", "candidate.pt"]) == 17
+    monkeypatch.setattr(cli, "cmd_export_student_candidate", fake_command)
+    assert cli.main(
+        [
+            "export-student-candidate",
+            "--checkpoint",
+            "candidate.pt",
+            "--output",
+            "candidate.onnx",
+        ]
+    ) == 17
+    monkeypatch.setattr(cli, "cmd_score_student", fake_command)
+    assert cli.main(
+        [
+            "score-student",
+            "--onnx",
+            "candidate.onnx",
+            "--manifest",
+            "manifest.jsonl",
+            "--split",
+            "validation",
+            "--batch-size",
+            "8",
+            "--device",
+            "cpu",
+            "--output",
+            "scores.npz",
+        ]
+    ) == 17
+
+    assert [command for command, _ in calls] == [
+        "inspect-student",
+        "export-student-candidate",
+        "score-student",
+    ]
+    assert calls[-1][1]["onnx"] == "candidate.onnx"
+    assert calls[-1][1]["checkpoint"] is None
+
+
+def test_inspect_student_validates_and_writes_machine_json(tmp_path, monkeypatch):
+    from dinov3_classifier import distillation
+    from dinov3_classifier.cli import cmd_inspect_student
+
+    monkeypatch.setattr(distillation, "_create_backbone", lambda architecture, pretrained: TinyBackbone())
+    monkeypatch.setattr(distillation, "_package_version", lambda name: "test-timm")
+    model = distillation.DistillationStudent(
+        "tiny", teacher_dim=2, image_size=(16, 32), pretrained=False, include_projector=False
+    )
+    checkpoint = tmp_path / "student_candidate.pt"
+    torch.save(_candidate_payload(distillation, model, "test-timm"), checkpoint)
+    output = tmp_path / "inspection.json"
+
+    assert cmd_inspect_student(Namespace(checkpoint=str(checkpoint), output=str(output))) == 0
+    report = json.loads(output.read_text())
+    assert report["artifact_role"] == "candidate"
+    assert report["deployment_approved"] is False
+    assert report["checkpoint_sha256"] == distillation.sha256_file(checkpoint)
+    assert report["validation"]["timm_runtime"] == "exact_match"
+    assert report["state_dict"]["contains_projector"] is False
+
+
+def test_inspect_student_rejects_schema_timm_and_metadata_mismatch(tmp_path, monkeypatch):
+    from dinov3_classifier import distillation
+
+    monkeypatch.setattr(distillation, "_create_backbone", lambda architecture, pretrained: TinyBackbone())
+    model = distillation.DistillationStudent(
+        "tiny", teacher_dim=2, image_size=(16, 32), pretrained=False, include_projector=False
+    )
+    checkpoint = tmp_path / "student_candidate.pt"
+    payload = _candidate_payload(distillation, model, "required-timm")
+    payload["artifact_role"] = "deployment"
+    torch.save(payload, checkpoint)
+    with pytest.raises(ValueError, match="artifact_role"):
+        distillation.inspect_student_candidate(checkpoint)
+
+    payload["artifact_role"] = "candidate"
+    torch.save(payload, checkpoint)
+    monkeypatch.setattr(distillation, "_package_version", lambda name: "other-timm")
+    with pytest.raises(ValueError, match="runtime has other-timm"):
+        distillation.inspect_student_candidate(checkpoint)
+
+
+def test_student_scoring_rejects_duplicate_and_missing_manifest_paths(tmp_path):
+    from dinov3_classifier.distillation import score_student_candidate
+
+    image = tmp_path / "image.jpg"
+    Image.new("RGB", (32, 16), "black").save(image)
+    duplicate = tmp_path / "duplicate.jsonl"
+    duplicate.write_text(
+        json.dumps({"image": str(image)}) + "\n" + json.dumps({"image": str(image)}) + "\n"
+    )
+    with pytest.raises(ValueError, match="duplicate image paths"):
+        score_student_candidate(
+            tmp_path / "unused.pt",
+            duplicate,
+            tmp_path / "scores.npz",
+            candidate_format="checkpoint",
+        )
+
+    missing = tmp_path / "missing.jsonl"
+    missing.write_text(json.dumps({"image": str(tmp_path / "absent.jpg")}) + "\n")
+    with pytest.raises(ValueError, match="missing images"):
+        score_student_candidate(
+            tmp_path / "unused.pt",
+            missing,
+            tmp_path / "scores.npz",
+            candidate_format="checkpoint",
+        )
+
+
+def test_checkpoint_student_scoring_records_provenance(tmp_path, monkeypatch):
+    from dinov3_classifier import distillation
+
+    monkeypatch.setattr(distillation, "_create_backbone", lambda architecture, pretrained: TinyBackbone())
+    monkeypatch.setattr(distillation, "_package_version", lambda name: "test-timm")
+    model = distillation.DistillationStudent(
+        "tiny", teacher_dim=2, image_size=(16, 32), pretrained=False, include_projector=False
+    ).eval()
+    checkpoint = tmp_path / "student_candidate.pt"
+    torch.save(_candidate_payload(distillation, model, "test-timm"), checkpoint)
+    image = tmp_path / "image.jpg"
+    Image.new("RGB", (32, 16), "black").save(image)
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(json.dumps({"image": str(image), "split": "validation"}) + "\n")
+    output = tmp_path / "scores.npz"
+
+    summary = distillation.score_student_candidate(
+        checkpoint,
+        manifest,
+        output,
+        candidate_format="checkpoint",
+        split="validation",
+        device_name="cpu",
+    )
+
+    scores = np.load(output)
+    assert summary["rows"] == 1
+    assert scores["artifact_role"].item() == "candidate_score"
+    assert scores["deployment_approved"].item() is False
+    assert scores["candidate_sha256"].item() == distillation.sha256_file(checkpoint)
+    assert scores["manifest_sha256"].item() == distillation.sha256_file(manifest)
+    assert scores["logits"].shape == scores["probs"].shape == (1,)
+
+
+def test_checkpoint_and_onnx_student_scoring_parity(tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    from dinov3_classifier import distillation
+
+    monkeypatch.setattr(distillation, "_create_backbone", lambda architecture, pretrained: TinyBackbone())
+    timm_version = distillation._package_version("timm")
+    assert timm_version is not None
+    torch.manual_seed(9)
+    model = distillation.DistillationStudent(
+        "tiny", teacher_dim=2, image_size=(16, 32), pretrained=False, include_projector=False
+    ).eval()
+    checkpoint = tmp_path / "student_candidate.pt"
+    torch.save(_candidate_payload(distillation, model, timm_version), checkpoint)
+    onnx_path = distillation.export_student_onnx(checkpoint, tmp_path / "student_candidate.onnx")
+    images = []
+    for index, color in enumerate((20, 180, 250)):
+        path = tmp_path / f"image_{index}.jpg"
+        Image.new("RGB", (24 + index, 12 + index), (color, color // 2, 5)).save(path)
+        images.append(path)
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(
+        "".join(
+            json.dumps({"image": str(path), "split": "validation"}) + "\n"
+            for path in images
+        )
+    )
+
+    checkpoint_scores = tmp_path / "checkpoint_scores.npz"
+    onnx_scores = tmp_path / "onnx_scores.npz"
+    distillation.score_student_candidate(
+        checkpoint,
+        manifest,
+        checkpoint_scores,
+        candidate_format="checkpoint",
+        split="validation",
+        batch_size=2,
+        device_name="cpu",
+    )
+    distillation.score_student_candidate(
+        onnx_path,
+        manifest,
+        onnx_scores,
+        candidate_format="onnx",
+        split="validation",
+        batch_size=2,
+        device_name="cpu",
+    )
+    checkpoint_data = np.load(checkpoint_scores)
+    onnx_data = np.load(onnx_scores)
+    np.testing.assert_allclose(onnx_data["logits"], checkpoint_data["logits"], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(onnx_data["probs"], checkpoint_data["probs"], rtol=1e-5, atol=1e-6)
+    assert checkpoint_data["paths"].tolist() == [str(path) for path in images]
+    assert checkpoint_data["candidate_sha256"].item() == distillation.sha256_file(checkpoint)
+    assert onnx_data["candidate_sha256"].item() == distillation.sha256_file(checkpoint)
+    assert checkpoint_data["manifest_sha256"].item() == distillation.sha256_file(manifest)
+    assert json.loads(checkpoint_data["preprocessing"].item()) == distillation.STUDENT_PREPROCESSING
+    assert json.loads(onnx_data["runtime"].item())["backend"] == "onnxruntime"
+
+
+def test_student_onnx_rejects_sidecar_and_graph_hash_mismatch(tmp_path, monkeypatch):
+    from dinov3_classifier import distillation
+    from dinov3_classifier.cli import cmd_export_student_candidate
+
+    monkeypatch.setattr(distillation, "_create_backbone", lambda architecture, pretrained: TinyBackbone())
+    monkeypatch.setattr(distillation, "_package_version", lambda name: "test-timm")
+    timm_version = "test-timm"
+    model = distillation.DistillationStudent(
+        "tiny", teacher_dim=2, image_size=(16, 32), pretrained=False, include_projector=False
+    )
+    checkpoint = tmp_path / "student_candidate.pt"
+    torch.save(_candidate_payload(distillation, model, timm_version), checkpoint)
+    onnx_path = tmp_path / "student_candidate.onnx"
+    assert cmd_export_student_candidate(
+        Namespace(checkpoint=str(checkpoint), output=str(onnx_path))
+    ) == 0
+    sidecar_path = onnx_path.with_suffix(".onnx.json")
+    sidecar = json.loads(sidecar_path.read_text())
+    original = dict(sidecar)
+
+    sidecar["checkpoint_sha256"] = "c" * 64
+    sidecar_path.write_text(json.dumps(sidecar))
+    with pytest.raises(ValueError, match="checkpoint hash mismatch"):
+        distillation.load_student_candidate_sidecar(onnx_path)
+
+    sidecar_path.write_text(json.dumps(original))
+    onnx_path.write_bytes(onnx_path.read_bytes() + b"tampered")
+    with pytest.raises(ValueError, match="ONNX hash mismatch"):
+        distillation.load_student_candidate_sidecar(onnx_path)
+
+
+def test_one_epoch_training_excludes_projector_from_candidate(tmp_path, monkeypatch):
     from dinov3_classifier import distillation
 
     monkeypatch.setattr(
         distillation, "_create_backbone", lambda architecture, pretrained: TinyBackbone()
     )
+    monkeypatch.setattr(distillation, "_package_version", lambda name: "test-timm")
     image_paths = []
     for index, color in enumerate((0, 64, 128, 192, 255)):
         path = tmp_path / f"image_{index}.jpg"
@@ -481,26 +749,32 @@ def test_one_epoch_training_excludes_projector_from_deployment(tmp_path, monkeyp
         augment=False,
     )
     training = torch.load(output / "student_training.pt", weights_only=False)
-    deployment = torch.load(output / "student_deployment.pt", weights_only=False)
+    candidate = torch.load(output / "student_candidate.pt", weights_only=True)
 
     assert summary["best_epoch"] == 1
     assert any(key.startswith("projector.") for key in training["state_dict"])
     assert training["teacher_center"].shape == (2,)
-    assert not any(key.startswith("projector.") for key in deployment["state_dict"])
-    assert summary["projector_in_deployment"] is False
-    assert deployment["preprocessing"]["letterbox_fill_rgb"] == [114, 114, 114]
-    assert deployment["validation_operating_point"] == summary["best_validation"]["operating_point"]
+    assert not any(key.startswith("projector.") for key in candidate["state_dict"])
+    assert summary["projector_in_candidate"] is False
+    assert candidate["artifact_role"] == "candidate"
+    assert candidate["deployment_approved"] is False
+    assert candidate["preprocessing"]["letterbox_fill_rgb"] == [114, 114, 114]
+    assert candidate["validation_operating_point"] == summary["best_validation"]["operating_point"]
 
     onnx_path = distillation.export_student_onnx(
-        output / "student_deployment.pt", output / "student.onnx"
+        output / "student_candidate.pt", output / "student_candidate.onnx"
     )
     import onnx
 
     exported = onnx.load(onnx_path)
     graph_names = [value.name for value in exported.graph.initializer]
     assert not any("projector" in name for name in graph_names)
-    sidecar = json.loads((output / "student.onnx.json").read_text())
+    sidecar = json.loads((output / "student_candidate.onnx.json").read_text())
+    assert sidecar["artifact_role"] == "candidate"
+    assert sidecar["deployment_approved"] is False
     assert sidecar["onnx_sha256"] == distillation.sha256_file(onnx_path)
+    assert sidecar["teacher_artifact_sha256"] == candidate["teacher_artifact_sha256"]
+    assert sidecar["manifest_sha256"] == candidate["manifest_sha256"]
     assert sidecar["operating_point"] == summary["best_validation"]["operating_point"]
 
 
@@ -523,14 +797,23 @@ def test_real_mobilenet_onnxruntime_parity(tmp_path):
     torch.save(
         {
             "schema_version": distillation.STUDENT_CHECKPOINT_SCHEMA,
+            "artifact_role": "candidate",
+            "deployment_approved": False,
             "architecture": architecture,
             "teacher_dim": 2,
+            "student_feature_dim": model.feature_dim,
             "image_size_hw": image_size,
+            "teacher_artifact_sha256": "a" * 64,
+            "manifest_sha256": "b" * 64,
+            "seed": 7,
+            "teacher_selection": {"mode": "all", "selected_rows": 2},
             "timm_version": timm.__version__,
+            "pretrained": False,
             "labels": {"negative": "no", "positive": "yes"},
             "preprocessing": distillation.STUDENT_PREPROCESSING,
             "validation_operating_point": {"threshold": 0.5},
-            "state_dict": distillation._deployment_state_dict(model),
+            "training_config": {"epochs_requested": 1},
+            "state_dict": distillation._candidate_state_dict(model),
         },
         checkpoint,
     )

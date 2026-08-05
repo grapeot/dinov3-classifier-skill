@@ -91,7 +91,7 @@
 - Added timm CNN student training with hard-label BCE, temperature-scaled Bernoulli logit distillation, and centered-cosine embedding distillation through a training-only projector.
 - Added deterministic teacher-universe capping. Every owner-labeled row is retained; unlabeled rows are allocated by leakage-resistant stratum and teacher-logit decile; selection seed, ordered path digest, and selected cell counts are persisted separately from the student seed.
 - Added per-image SHA-256 binding from embedding caches through teacher artifacts; selected images are revalidated before training. Unlabeled validation-universe rows participate in group isolation but not metrics, and final singleton batches are merged rather than dropped.
-- Candidate checkpoints bind architecture, exact timm version, preprocessing, labels, validation operating point, teacher/manifest hashes, training configuration, and teacher selection. The projector is excluded from candidate deployment state and ONNX graphs.
+- Candidate checkpoints bind architecture, exact timm version, preprocessing, labels, validation operating point, teacher/manifest hashes, training configuration, and teacher selection. The projector is excluded from `student_candidate.pt` and ONNX graphs.
 - Removed direct ONNX export from `distill`. Distilled students remain candidates until student-specific scoring, complete disagreement review, deployment sign-off, quantization validation, and a gated export command exist.
 - Verified tagged MobileNetV4 Small and Medium output 1,280-dimensional pre-logit features despite stale model metadata. Dummy-forward feature probing and singleton-batch handling prevent shape and pooled-BatchNorm failures.
 - Private labeled-only one-epoch smokes reached AP 0.9820 for MobileNetV4 Small 0.5x and AP 0.9703 for MobileNetV4 Medium. PyTorch/ONNX maximum absolute logit differences were below `2e-6`.
@@ -102,6 +102,16 @@
 - Moving H/seed42 to MobileNetV4 Medium did not improve validation quality: AP 0.98299 and max-F1 0.95152. Medium remains an Orange Pi conversion candidate for hardware comparison, not the accuracy winner.
 - Physical hardware validation is complete for both frozen candidates. MobileNetV4 Small ESP-DL INT16 retained AP 0.99223 on ESP32-S3 at 4.21 inference FPS, with stable memory and die temperature over 133 seconds of measured inference. MobileNetV4 Medium RKNN INT8 reached AP 0.98565 on RK3588 at 326.08 inference FPS, with stable NPU temperature and frequency over 120 seconds. Both targets require their newly derived quantized thresholds; these are isolated inference benchmarks rather than camera-to-action latency measurements.
 
+## 2026-08-05 - Student candidate lifecycle
+
+- Renamed the distilled inference checkpoint to `student_candidate.pt`; no legacy filename fallback exists.
+- Added explicit `artifact_role: candidate` and `deployment_approved: false` flags to candidate checkpoints and ONNX sidecars while preserving teacher artifact, manifest, selection, preprocessing, and training provenance.
+- Added `inspect-student` for machine-readable schema, metadata, state summary, and exact timm-version validation without model construction or image access.
+- Added `export-student-candidate` for unapproved ONNX candidates and hash-bound sidecars. The command is an evaluation artifact export, not a deployment approval path.
+- Added `score-student` for ordered manifest scoring through either PyTorch checkpoints or ONNX Runtime. Score NPZ files include raw logits, probabilities, image hashes, ordered-path universe identity, candidate and manifest hashes, source provenance, preprocessing, split, and runtime.
+- Added fail-closed tests for CLI dispatch, candidate flags, inspection, candidate export, checkpoint/ONNX scoring parity, duplicate and missing manifest paths, and sidecar/checkpoint/graph hash mismatches.
+- Kept the existing reviewed DINO deployment gate unchanged. Student candidates still require complete teacher-versus-student disagreement review and explicit owner approval; no approved student deployment export exists.
+
 ## Remaining Gaps
 
 - No data augmentation or multi-crop feature averaging support.
@@ -110,7 +120,7 @@
 - Resolution sweeping and frame extraction commands exist, but have not been executed end to end in this public repository.
 - ONNX export emits a PyTorch dynamo `dynamic_axes` deprecation warning.
 - Garage production now uses a private unified ONNX candidate; public skill export still keeps the strict owner-signoff gate for generic deployments.
-- Distilled student deployment lacks a gated score/review/export path; candidate checkpoints must not be represented as deployable artifacts.
+- Distilled students can now be inspected, exported as unapproved ONNX candidates, and scored for review. Complete disagreement review, explicit owner approval, and an approval-bound student deployment export remain intentionally absent.
 
 ## Pitfalls
 

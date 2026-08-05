@@ -444,9 +444,45 @@ At minimum, distinguish these questions:
 
 Run multiple student seeds against the identical teacher selection. Compare validation AP and the validation-derived operating point; do not select a recipe from one favorable seed. Move only the accepted recipe to a larger student architecture.
 
-The embedding projector is training-only. Candidate deployment checkpoints and ONNX graphs exclude it. Candidate checkpoints bind the teacher artifact, manifest, timm version, preprocessing, label semantics, validation threshold, training configuration, and teacher selection.
+The embedding projector is training-only. `student_candidate.pt` and candidate ONNX graphs exclude it. Candidate checkpoints bind the teacher artifact, manifest, timm version, preprocessing, label semantics, validation threshold, training configuration, and teacher selection. They explicitly carry `artifact_role: candidate` and `deployment_approved: false`.
 
-`distill` intentionally does not export ONNX. A distilled student changes the model boundary and requires student-specific full-universe scoring, disagreement review, owner approval, quantization validation, and a gated export path. Until those steps exist and pass, report it as a candidate checkpoint rather than a deployable model. Quantized models require their own validation threshold; never inherit the float threshold automatically.
+Inspect the frozen checkpoint before using it. Inspection validates the schema, metadata, exact timm version, source provenance, preprocessing, and projector-free state without constructing the model or opening private images:
+
+```bash
+dinov3-classifier inspect-student \
+  --checkpoint ./data/distillation/runs/<run>/student_candidate.pt \
+  --output ./data/distillation/runs/<run>/student_candidate.inspect.json
+```
+
+Exporting a candidate ONNX enables parity tests and review; it is not deployment approval:
+
+```bash
+dinov3-classifier export-student-candidate \
+  --checkpoint ./data/distillation/runs/<run>/student_candidate.pt \
+  --output ./data/distillation/runs/<run>/student_candidate.onnx
+```
+
+The adjacent `.onnx.json` sidecar repeats the candidate/unapproved flags, checkpoint and graph hashes, source provenance, preprocessing, labels, and validation operating point. Never remove, replace, or bypass it.
+
+Score the complete review manifest directly through the checkpoint and ONNX candidate. Manifest paths must be unique and present; row order is preserved. When comparing against `score` output in the workbench, the manifest order must exactly match the embedding-cache order so both artifacts have the same ordered-path universe digest:
+
+```bash
+dinov3-classifier score-student \
+  --checkpoint ./data/distillation/runs/<run>/student_candidate.pt \
+  --manifest ./data/full_universe_manifest.jsonl \
+  --batch-size 32 \
+  --device auto \
+  --output ./data/distillation/runs/<run>/student_checkpoint_scores.npz
+
+dinov3-classifier score-student \
+  --onnx ./data/distillation/runs/<run>/student_candidate.onnx \
+  --manifest ./data/full_universe_manifest.jsonl \
+  --batch-size 32 \
+  --device cpu \
+  --output ./data/distillation/runs/<run>/student_onnx_scores.npz
+```
+
+Require checkpoint/ONNX raw-logit parity, then use `visualize-models --count 0` to produce the complete teacher-versus-student disagreement cohort. Every disagreement still needs an explicit owner verdict, followed by owner approval. No command in this repository converts a student candidate into an approved deployment, and the existing reviewed DINO `export` gate must not be bypassed or repurposed. Quantized models require their own validation threshold; never inherit the float threshold automatically.
 
 ## Phase 6: Deployment
 
