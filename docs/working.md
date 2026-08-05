@@ -77,6 +77,21 @@
 - Cache the full embedding universe once. Probe training, scoring, and active sampling passes should not rerun the backbone.
 - The combined ONNX backbone and probe loaded successfully in ONNX Runtime with input shape `(batch, 3, 126, 224)`.
 
+## 2026-08-05 - CNN distillation infrastructure
+
+- Added split-safe teacher artifact export with aligned DINO features, raw single-head logits, leakage strata, image-size provenance, and source hashes. Export requires current probe metadata proving the exact training split, paths, and labels.
+- Added timm CNN student training with hard-label BCE, temperature-scaled Bernoulli logit distillation, and centered-cosine embedding distillation through a training-only projector.
+- Added deterministic teacher-universe capping. Every owner-labeled row is retained; unlabeled rows are allocated by leakage-resistant stratum and teacher-logit decile; selection seed, ordered path digest, and selected cell counts are persisted separately from the student seed.
+- Added per-image SHA-256 binding from embedding caches through teacher artifacts; selected images are revalidated before training. Unlabeled validation-universe rows participate in group isolation but not metrics, and final singleton batches are merged rather than dropped.
+- Candidate checkpoints bind architecture, exact timm version, preprocessing, labels, validation operating point, teacher/manifest hashes, training configuration, and teacher selection. The projector is excluded from candidate deployment state and ONNX graphs.
+- Removed direct ONNX export from `distill`. Distilled students remain candidates until student-specific scoring, complete disagreement review, deployment sign-off, quantization validation, and a gated export command exist.
+- Verified tagged MobileNetV4 Small and Medium output 1,280-dimensional pre-logit features despite stale model metadata. Dummy-forward feature probing and singleton-batch handling prevent shape and pooled-BatchNorm failures.
+- Private labeled-only one-epoch smokes reached AP 0.9820 for MobileNetV4 Small 0.5x and AP 0.9703 for MobileNetV4 Medium. PyTorch/ONNX maximum absolute logit differences were below `2e-6`.
+- ESP-PPQ INT16 conversion produced a 2.0 MB Small artifact with 98.4% float/quant prediction agreement on a 64-row simulator subset. The Medium ORT QDQ INT8 proxy reduced 33.7 MB to 8.7 MB and preserved AP (0.9703 to 0.9699) while shifting score calibration materially. ORT is not RKNN evidence, and quantized thresholds must be derived again.
+- A provenance-complete replacement teacher probe reproduced the existing unified probe exactly with zero logit difference and validation AP 0.9765. The full train-universe artifact contains 115,548 rows over four isolated train dates.
+- Three-seed labeled-only ablation results were statistically close: H AP `0.9905 +/- 0.0013`; L-S AP `0.9912 +/- 0.0010`. A one-epoch full-universe L-U benchmark took 511.7 seconds on MPS, motivating a fixed 12,000-row capped experiment rather than silently spending 6-8 hours on the full matrix.
+- RKNN conversion remains blocked until a supported Linux toolkit environment or Orange Pi hardware is available. No physical-device latency claim has been made.
+
 ## Remaining Gaps
 
 - No data augmentation or multi-crop feature averaging support.
@@ -85,6 +100,7 @@
 - Resolution sweeping and frame extraction commands exist, but have not been executed end to end in this public repository.
 - ONNX export emits a PyTorch dynamo `dynamic_axes` deprecation warning.
 - The current deterministic classifier has not passed final owner review or been exported as the signed final ONNX; production deployment remains a separate operational step.
+- Distilled student deployment lacks a gated score/review/export path; candidate checkpoints must not be represented as deployable artifacts.
 
 ## Pitfalls
 

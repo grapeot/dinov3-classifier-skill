@@ -117,20 +117,53 @@ def cmd_extract(args):
 
 def cmd_train(args):
     from .training import train_torch_probe, LinearProbe
-    from .data import load_manifest, load_owner_signoff, manifest_semantic_sha256
+    from .data import file_sha256, load_manifest, load_owner_signoff, manifest_semantic_sha256
     records = load_manifest(args.manifest)
     features, valid_records = load_manifest_features(records, args.features, args.embeddings, split=args.split)
     seed = getattr(args, "seed", 42)
 
     if args.dual_head:
+        if any(
+            record.get("label_black") not in {"yes", "no"}
+            or record.get("label_white") not in {"yes", "no"}
+            for record in valid_records
+        ):
+            raise ValueError("dual-head training requires explicit yes/no labels for both heads")
         labels_black = np.array([1 if r.get("label_black") == "yes" else 0 for r in valid_records])
         labels_white = np.array([1 if r.get("label_white") == "yes" else 0 for r in valid_records])
         probe = train_torch_probe(features, [labels_black, labels_white], in_dim=features.shape[1], balanced=args.balanced, seed=seed)
     else:
+        if any(record.get("label") not in {"yes", "no"} for record in valid_records):
+            raise ValueError("single-head training requires explicit yes/no labels")
         labels = np.array([1 if r.get("label") == "yes" else 0 for r in valid_records])
         probe = train_torch_probe(features, labels, in_dim=features.shape[1], balanced=args.balanced, seed=seed)
 
-    metadata = {}
+    training_paths = sorted(str(record["image"]) for record in valid_records)
+    training_rows = sorted(
+        (
+            {
+                "image": str(record["image"]),
+                **(
+                    {"labels": [record["label_black"], record["label_white"]]}
+                    if args.dual_head
+                    else {"label": record["label"]}
+                ),
+                "split": args.split,
+            }
+            for record in valid_records
+        ),
+        key=lambda record: record["image"],
+    )
+    metadata = {
+        "training_split": args.split,
+        "training_manifest_sha256": file_sha256(args.manifest),
+        "training_paths_sha256": hashlib.sha256(
+            json.dumps(training_paths, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "training_rows_sha256": hashlib.sha256(
+            json.dumps(training_rows, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
     record_signoff_ids = [record.get("owner_signoff_id") for record in records]
     signoff_ids = {value for value in record_signoff_ids if value}
     if len(signoff_ids) > 1:
@@ -413,6 +446,7 @@ def cmd_embed(args):
     """Extract DINOv3 features for ALL frames in a directory and cache them."""
     from pathlib import Path
     import os
+    from .data import file_sha256
     from .feature_extraction import DINOv3FeatureExtractor
 
     data_dir = Path(args.data_dir)
@@ -444,6 +478,7 @@ def cmd_embed(args):
         output,
         features=features,
         paths=np.array(all_frames, dtype=object),
+        image_sha256=np.array([file_sha256(path) for path in all_frames]),
         image_size=np.array(canonical_image_size(image_size)),
     )
     print(f"Saved to {output}")
@@ -526,6 +561,58 @@ def cmd_score(args):
         universe_sha256=file_sha256(args.embeddings),
     )
     print(f"Scored {len(probs)} embeddings -> {output}")
+    return 0
+
+
+def cmd_export_teacher(args):
+    from .distillation import export_teacher_artifact
+
+    metadata = export_teacher_artifact(
+        embeddings_path=args.embeddings,
+        classifier_path=args.classifier,
+        split_manifest_path=args.split_manifest,
+        output_path=args.output,
+        split=args.split,
+        strata_key=args.strata,
+        labeled_only=args.labeled_only,
+        batch_size=args.batch_size,
+        image_size=canonical_image_size(args.image_size) if args.image_size else None,
+    )
+    print(json.dumps(metadata, sort_keys=True))
+    return 0
+
+
+def cmd_distill(args):
+    from .distillation import train_distillation_student
+
+    parsed_size = parse_image_size(args.image_size)
+    image_size = parsed_size if isinstance(parsed_size, tuple) else (parsed_size, parsed_size)
+    summary = train_distillation_student(
+        teacher_artifact_path=args.teacher_artifact,
+        manifest_path=args.manifest,
+        output_dir=args.output_dir,
+        architecture=args.architecture,
+        image_size=image_size,
+        train_split=args.train_split,
+        validation_split=args.validation_split,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
+        hard_weight=args.hard_weight,
+        logit_weight=args.logit_weight,
+        embedding_weight=args.embedding_weight,
+        temperature=args.temperature,
+        balanced_hard=args.balanced_hard,
+        seed=args.seed,
+        patience=args.patience,
+        device_name=args.device,
+        pretrained=not args.no_pretrained,
+        augment=not args.no_augment,
+        max_teacher_rows=args.max_teacher_rows,
+        selection_seed=args.selection_seed,
+    )
+    print(json.dumps({key: summary[key] for key in ("best_epoch", "best_validation")}, sort_keys=True))
     return 0
 
 
@@ -762,6 +849,63 @@ def main():
     p_score.add_argument("--image-size", default=None, help="Legacy embedding cache provenance")
     p_score.add_argument("--output", required=True)
     p_score.set_defaults(func=cmd_score)
+
+    p_teacher = sub.add_parser(
+        "export-teacher",
+        help="Export split-safe DINO embeddings and raw probe logits for student distillation",
+    )
+    p_teacher.add_argument("--embeddings", required=True, help="Universe embedding NPZ")
+    p_teacher.add_argument("--classifier", required=True, help="Single-head DINO linear probe")
+    p_teacher.add_argument(
+        "--split-manifest",
+        required=True,
+        help="Universe split manifest; non-date strata require every embedding path",
+    )
+    p_teacher.add_argument("--split", default="train")
+    p_teacher.add_argument("--strata", default="date", help="Leakage-isolation field, e.g. date or session")
+    p_teacher.add_argument("--labeled-only", action="store_true")
+    p_teacher.add_argument("--batch-size", type=int, default=1024)
+    p_teacher.add_argument("--image-size", default=None, help="Legacy embedding cache provenance")
+    p_teacher.add_argument("--output", required=True)
+    p_teacher.set_defaults(func=cmd_export_teacher)
+
+    p_distill = sub.add_parser(
+        "distill", help="Train a CNN student candidate from DINO embeddings and logits"
+    )
+    p_distill.add_argument("--teacher-artifact", required=True)
+    p_distill.add_argument("--manifest", required=True, help="Hard-label train/validation manifest")
+    p_distill.add_argument("--architecture", required=True, help="timm CNN architecture")
+    p_distill.add_argument("--image-size", required=True, help="Student input size, e.g. 224x128")
+    p_distill.add_argument("--output-dir", required=True)
+    p_distill.add_argument("--train-split", default="train")
+    p_distill.add_argument("--validation-split", default="validation")
+    p_distill.add_argument("--epochs", type=int, default=30)
+    p_distill.add_argument("--batch-size", type=int, default=32)
+    p_distill.add_argument("--learning-rate", type=float, default=3e-4)
+    p_distill.add_argument("--weight-decay", type=float, default=1e-4)
+    p_distill.add_argument("--hard-weight", type=float, default=1.0)
+    p_distill.add_argument("--logit-weight", type=float, default=1.0)
+    p_distill.add_argument("--embedding-weight", type=float, default=0.25)
+    p_distill.add_argument("--temperature", type=float, default=2.0)
+    p_distill.add_argument("--balanced-hard", action="store_true")
+    p_distill.add_argument("--seed", type=int, default=42)
+    p_distill.add_argument("--patience", type=int, default=5)
+    p_distill.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"])
+    p_distill.add_argument("--no-pretrained", action="store_true")
+    p_distill.add_argument("--no-augment", action="store_true")
+    p_distill.add_argument(
+        "--max-teacher-rows",
+        type=int,
+        default=None,
+        help="Keep all labels and stratify unlabeled rows by group and teacher-logit decile",
+    )
+    p_distill.add_argument(
+        "--selection-seed",
+        type=int,
+        default=42,
+        help="Fixed teacher-row sampling seed, independent of the student seed",
+    )
+    p_distill.set_defaults(func=cmd_distill)
 
     p_merge = sub.add_parser("merge-audits", help="Merge visual-audit JSONL files into a training manifest")
     p_merge.add_argument("--base", default=None, help="Previously audited manifest to retain")

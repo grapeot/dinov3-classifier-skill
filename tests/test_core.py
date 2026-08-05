@@ -451,6 +451,39 @@ def test_train_rejects_partially_signed_manifest(tmp_path):
         cmd_train(args)
 
 
+def test_train_accepts_dual_head_labels(tmp_path):
+    import json
+    from argparse import Namespace
+    import numpy as np
+    from dinov3_classifier.cli import cmd_train
+    from dinov3_classifier.training import LinearProbe
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(
+        json.dumps({"image": "a.jpg", "label_black": "yes", "label_white": "no"}) + "\n"
+        + json.dumps({"image": "b.jpg", "label_black": "no", "label_white": "yes"}) + "\n"
+    )
+    features = tmp_path / "features.npz"
+    np.savez(features, features=np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32), indices=np.array([0, 1]))
+    output = tmp_path / "probe.pt"
+    args = Namespace(
+        manifest=str(manifest),
+        features=str(features),
+        embeddings=None,
+        split=None,
+        dual_head=True,
+        balanced=False,
+        image_size="224x126",
+        output=str(output),
+        signoff=None,
+        seed=42,
+    )
+
+    cmd_train(args)
+
+    assert len(LinearProbe.load(str(output)).heads) == 2
+
+
 def test_export_rejects_truncated_review_cohort(tmp_path):
     import json
     from argparse import Namespace

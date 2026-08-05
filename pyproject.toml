@@ -23,6 +23,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+distillation = [
+    "timm>=1.0,<1.1",
+]
 inference = [
     "onnxruntime>=1.17",
 ]

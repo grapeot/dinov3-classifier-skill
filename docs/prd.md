@@ -2,7 +2,7 @@
 
 ## Product Definition
 
-The product is an AI-agent workflow backed by a Python CLI. It converts an unlabeled image collection and a binary visual question into a reviewed, lightweight ONNX classifier built from a frozen DINOv3 backbone and a linear probe.
+The product is an AI-agent workflow backed by a Python CLI. It converts an unlabeled image collection and a binary visual question into a reviewed ONNX classifier built from a frozen DINOv3 backbone and a linear probe. When the reviewed teacher is too large for a target device, the workflow can also train a provenance-bound CNN student candidate for later hardware-specific validation and gated deployment.
 
 ## Target User
 
@@ -24,6 +24,7 @@ A workflow that optimizes solely for average precision can still fail in real ap
 - Give the human task owner ultimate authority over business semantics and edge cases.
 - Bind corrected labels, model checkpoints, thresholds, and reviewed cohorts through cryptographic digests.
 - Fail closed whenever provenance, threshold, or review evidence is incomplete or mismatched.
+- Preserve every owner label when computationally capping an unlabeled distillation universe, and freeze one deterministic teacher selection across comparative runs.
 
 ## Workflow
 
@@ -31,7 +32,8 @@ A workflow that optimizes solely for average precision can still fail in real ap
 2. **Mining**: Embed the universe, sample diverse seeds, audit candidate labels, train a seed probe, and iterate over positive, boundary, and low-negative strata.
 3. **Training and evaluation**: Build a leakage-resistant split, sweep input resolutions, train deterministically, derive the operating threshold on validation data, and optionally evaluate a sealed external reference set.
 4. **Workbench and calibration**: Display dataset boundaries and full-universe model disagreements, collect task-owner overrides, retrain, and review the resulting disagreement cohort.
-5. **Deployment**: Export a combined ONNX model and an optional downstream-agent prompt only when calibration and deployment sign-offs match the exact evaluated artifacts.
+5. **Optional edge distillation**: Export split-safe teacher embeddings and logits, compare CNN student loss recipes, and use deterministic stratum/logit sampling when a measured full-universe experiment exceeds the compute budget.
+6. **Deployment**: Export a combined ONNX model and an optional downstream-agent prompt only when calibration and deployment sign-offs match the exact evaluated artifacts.
 
 ## User Stories
 
@@ -41,6 +43,7 @@ A workflow that optimizes solely for average precision can still fail in real ap
 - As a reviewer, I can examine images nearest a decision threshold alongside prediction disagreements between two candidate models.
 - As a mobile user, I can open workbench review pages over an explicitly enabled local network without exposing private manifests or absolute paths.
 - As a deployer, I can verify that the exported ONNX model, operating threshold, review queue, and sign-offs reference the identical model evaluation state.
+- As an edge developer, I can cap a redundant teacher universe without dropping owner labels or changing the sampled rows between student seeds.
 
 ## Functional Requirements
 
@@ -55,6 +58,10 @@ A workflow that optimizes solely for average precision can still fail in real ap
 - Append-only task-owner override provenance and dataset semantic digests
 - Calibration and deployment sign-off validation
 - Combined backbone-plus-probe ONNX export and downstream prompt generation
+- Split-safe single-head teacher artifacts containing aligned DINO embeddings and raw logits
+- Hard-label, Bernoulli-logit, and centered-cosine embedding distillation into timm CNN students
+- Deterministic teacher-universe caps that retain all labels and stratify unlabeled rows by leakage-resistant group and teacher-logit decile
+- Candidate student checkpoints that bind preprocessing, threshold, source and per-image hashes, training configuration, and ordered teacher-selection identity
 
 ## Non-Goals
 
@@ -62,6 +69,7 @@ A workflow that optimizes solely for average precision can still fail in real ap
 - Replacing human judgment in safety-critical decisions
 - Real-time video streaming server infrastructure
 - NPU-specific compilation or hardware conversion
+- Ungated deployment of distilled or quantized student models
 - General object detection, bounding-box localization, or semantic segmentation
 - Browser-based editing of source manifests
 - Supporting more than two models in a single disagreement page in the initial release
@@ -76,5 +84,6 @@ A workflow that optimizes solely for average precision can still fail in real ap
 - Static HTTP serving exposes only generated HTML files and optimized image assets.
 - Private artifacts remain outside tracked repository files and the served static directory.
 - Final export rejects unsigned data, stale classifiers, mismatched thresholds, incomplete cohorts, altered queues, and rows without explicit owner verdict metadata.
+- Distillation tests prove label retention, deterministic selection, cell coverage, projector exclusion, checkpoint provenance, and PyTorch/ONNX Runtime parity when optional runtime dependencies are installed.
 
 Task performance targets depend on the domain. The workflow must report measured validation and external metrics without promising universal accuracy, fixed latency reduction, or guaranteed cost savings across arbitrary tasks.

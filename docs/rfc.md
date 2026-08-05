@@ -19,6 +19,7 @@ frozen DINOv3 ViT-S/16 -> 384-dimensional CLS token -> linear probe
                  +-> validation metrics and operating threshold
                  +-> dataset/model workbench and private review queues
                  +-> signed combined ONNX export
+                 +-> split-safe embeddings/raw logits -> optional CNN student candidate
 ```
 
 The agent manages sequencing and decision boundaries. The CLI handles deterministic transformations, validation, provenance tracking, and export verification. The task owner holds ultimate authority over positive and negative business definitions.
@@ -40,6 +41,26 @@ Initial sampling maximizes embedding diversity. Subsequent active sampling batch
 ### Training and evaluation layer
 
 The trainable classifier is a deterministic PyTorch linear probe fitted over frozen CLS features. Class-balanced binary cross-entropy loss prevents rare-positive seed probes from collapsing into all-negative predictions. Dataset splits are partitioned by session, date, location, or another leakage-resistant group. Operating thresholds are derived exclusively from validation predictions and become invalid whenever the classifier is retrained.
+
+### Optional distillation layer
+
+`export-teacher` creates a single-split NPZ containing ordered image paths, per-image SHA-256 values, DINO features, raw single-head probe logits, strata, and source hashes. Export verifies that the probe was trained on the exact labeled paths and values in the requested split. Student training re-hashes selected images before loading them. The manifest assigns complete leakage-resistant strata; unknown groups, cross-split groups, missing labels, duplicate paths, modified images, and provenance mismatches fail closed. Unlabeled universe rows may exist in train and validation strata, while evaluation uses only explicit validation labels.
+
+The student is a timm CNN with a binary classifier head and an optional training-only linear projector into teacher-feature space. Its objective is:
+
+```text
+L = hard_weight * BCE(owner labels)
+  + logit_weight * T^2 * BCE(student_logit / T, sigmoid(teacher_logit / T))
+  + embedding_weight * centered_cosine(projected_feature, teacher_feature)
+```
+
+Sparse hard labels use a global-density correction so their configured loss weight does not depend on random per-batch label counts. Class balancing remains a separate option. The projector and teacher center are retained in the training checkpoint; the projector is excluded from the candidate deployment checkpoint and ONNX graph.
+
+MobileNet-style pooled BatchNorm cannot train on a singleton batch. A deterministic batch sampler merges a final singleton into the preceding batch instead of dropping it, so every selected row remains present in every epoch.
+
+When the complete teacher universe is too expensive, `--max-teacher-rows` retains every labeled row and samples unlabeled rows proportionally by `(stratum, teacher-logit decile)`. Every non-empty cell receives at least one row whenever unlabeled rows are requested. `--selection-seed` controls this fixed dataset transformation independently from the student training seed. Checkpoints record source and selected row counts, ordered selected-path digest, selected-cell counts, and both seeds.
+
+Student checkpoints also bind architecture, exact timm version, image dimensions, letterbox and normalization contract, labels, validation-derived operating point, source artifact hashes, and training hyperparameters. `distill` emits candidates only. Direct student ONNX deployment remains outside the CLI until student scoring, complete disagreement review, deployment sign-off, and post-quantization threshold validation are integrated.
 
 ### Visual workbench
 
@@ -87,6 +108,10 @@ Static web pages are portable, viewable on mobile viewports, and easy to serve v
 
 Cryptographic hashes do not guarantee that a human decision was correct. They ensure that the reviewed data, evaluated model, and exported artifacts are identical. This prevents accidental exports following retraining, queue truncation, threshold drift, or artifact substitution.
 
+### Deterministic capping instead of ad hoc frame dropping
+
+Dense video universes can make multi-seed distillation cost scale with redundant adjacent frames. A one-epoch full-universe benchmark establishes whether capping is necessary. If it is, a fixed stratum/logit selection preserves group coverage, score-distribution coverage, and every owner label while making comparative experiments tractable. This is subsampling rather than upsampling: labels become denser only because unlabeled rows are capped. Changing the cap or selection seed defines a different experiment and invalidates direct comparisons.
+
 ## Privacy And Security
 
 - The `data/` and `models/` directories are gitignored and must store all private or generated artifacts.
@@ -106,5 +131,6 @@ Current system boundaries:
 - No browser-side manifest editing
 - Comparison restricted to exactly two models
 - No public real-backbone end-to-end integration test in CI
+- No gated student scoring, disagreement-review, or deployment-export command yet
 
-Future extensions may include multi-crop feature averaging, a resumable active-learning loop orchestrator, support for comparing more than two models, browser-based review exports, and hardware-specific deployment acceleration.
+Future extensions may include multi-crop feature averaging, a resumable active-learning loop orchestrator, support for comparing more than two models, browser-based review exports, gated student deployment, and hardware-specific deployment acceleration.
