@@ -1,105 +1,110 @@
-# RFC — DINOv3 Classifier Skill
+# RFC - DINOv3 Classifier Skill
 
 ## Architecture
 
+```text
+Human task owner
+  defines business semantics and approves edge cases
+                 |
+                 v
+AI agent reads skills/skill.md and orchestrates the workflow
+                 |
+                 v
+dinov3-classifier CLI
+  frames -> embeddings -> sampling -> blind audit -> manifest
+                 |
+                 v
+frozen DINOv3 ViT-S/16 -> 384-dimensional CLS token -> linear probe
+                 |
+                 +-> validation metrics and operating threshold
+                 +-> dataset/model workbench and private review queues
+                 +-> signed combined ONNX export
 ```
-Unlabeled images ──► Local LLM (label) ──► Contact sheet (audit) ──► Balanced dataset
-                                                                          │
-                                                                          ▼
-                                              DINOv3 ViT-S/16 (frozen) ──► CLS token (384-dim)
-                                                                          │
-                                                                          ▼
-                                                    Linear probe (trainable, <1K params)
-                                                                          │
-                                                                          ▼
-                                                    ONNX export (backbone + probe merged)
-                                                                          │
-                                                                          ▼
-                                                     deploy_prompt.md (for downstream agents)
-                                                                           │
-                         score NPZ + manifests + audits ────────────────────┤
-                                                                           ▼
-                                      Static CV workbench (HTML + JPEG assets + local JSONL queues)
-```
 
-## Key Design Decisions
+The agent manages sequencing and decision boundaries. The CLI handles deterministic transformations, validation, provenance tracking, and export verification. The task owner holds ultimate authority over positive and negative business definitions.
 
-### Frozen backbone + linear probe, not fine-tuning
+## Components
 
-- 444 images is enough for a linear probe but not for fine-tuning a 22M backbone.
-- Feature extraction is done once and cached; training takes seconds.
-- The backbone generalizes from self-supervised pretraining on 1.7B images; the probe only learns the task-specific boundary.
+### Agent workflow
 
-### CLS token, not patch tokens
+`skills/skill.md` is the canonical execution guide. It defines the reference firewall, blind-audit standards, stopping criteria, human calibration gates, and deployment gates. There is intentionally no single-command autonomous loop because visual inspection and task-owner reviews serve as explicit checkpoint pauses.
 
-- The CLS token is a global representation designed for classification.
-- DINOv3's paper uses CLS token for linear probe evaluation on ImageNet.
-- Patch tokens are for dense prediction (segmentation, detection) — not needed here.
+### Data and feature layer
 
-### Aspect-ratio preserved, not square
+The CLI extracts video frames, enumerates image directories, and caches frozen DINOv3 CLS embeddings. Embedding caches store ordered file paths alongside image-size provenance metadata, allowing downstream sampling and scoring commands to detect resolution mismatches.
 
-- DINOv3 uses RoPE positional encoding, natively supporting non-square inputs.
-- Forcing square resize on 16:9 images distorts spatial relationships and degrades CLS token quality.
-- Empirically, 224x126 (16:9) achieves AP=1.0 vs 224x224 AP=0.98 on the garage door dataset.
-- The CLI defaults to a resolution sweep; the best resolution is selected by AP.
+### Mining and audit layer
 
-### Local LLM for labeling, not API
+Initial sampling maximizes embedding diversity. Subsequent active sampling batches combine diversified likely positives, decision-boundary cases, and low-negative checks. Candidate labels can originate from LM Studio or another agent-accessible vision model, but blind visual auditing forms an independent layer of evidence. Blind rendering prevents proposal anchoring; stable audit IDs and sidecar files preserve exact thumbnail-to-source mapping.
 
-- Labeling requires sending images to a vision-capable model. A local LLM (LM Studio + Qwen 3 VL) avoids per-image API costs during iteration.
-- The LLM is only needed during mining, never during inference.
-- The CLI calls LM Studio's OpenAI-compatible API (`http://localhost:1234/v1`).
+### Training and evaluation layer
 
-### Single ONNX export
+The trainable classifier is a deterministic PyTorch linear probe fitted over frozen CLS features. Class-balanced binary cross-entropy loss prevents rare-positive seed probes from collapsing into all-negative predictions. Dataset splits are partitioned by session, date, location, or another leakage-resistant group. Operating thresholds are derived exclusively from validation predictions and become invalid whenever the classifier is retrained.
 
-- The frozen backbone and the linear probe are merged into one ONNX graph.
-- Input: raw image tensor (after resize + normalize). Output: classification logits.
-- This simplifies deployment: one file, one `onnxruntime.InferenceSession`, no PyTorch dependency at inference time.
+### Visual workbench
 
-### Mini computer vision workbench, not a notebook
+The `visualize-dataset` command ranks labelled samples by distance to a supplied decision threshold. The `visualize-models` command compares score artifacts from two models evaluated over the same ordered embedding universe, outputting every disagreeing prediction when `--count 0` is specified. Score files and review queues embed classifier, universe, comparison, and cohort digests.
 
-- `visualize-dataset` accepts repeated `NAME=manifest`, `NAME=scores`, and optional repeatable `NAME=audit` inputs.
-- For each dataset it ranks labeled images by `abs(probability - threshold)`, takes N unique cases, and omits cross-dataset duplicates.
-- `visualize-models` requires two score artifacts with identical ordered paths. It evaluates the full shared universe, retains only different predicted labels, and ranks them by absolute probability gap.
-- Both commands copy optimized JPEG assets into a portable static directory and emit machine-readable queues into a non-served sibling directory named `<output>_private`.
-- Audit files are evidence layers, not immutable truth. Later audit files override earlier records by image, supporting iterative review and disagreement resolution.
+Generated workbench pages contain optimized JPEG assets and display filenames rather than absolute paths. Machine-readable queues are saved to a separate private directory outside the static web root.
 
-### Static serving and privacy boundary
+### Sign-off and export
 
-- `serve-workbench` defaults to `127.0.0.1`; users must explicitly choose `0.0.0.0` for phone/LAN access.
-- The HTTP handler allows only the index, the two HTML pages, and generated JPEG assets.
-- JSONL queues, score artifacts, source manifests, and absolute filesystem paths remain outside the static root or return HTTP 404.
-- The HTML itself displays only image filenames and review metadata, never raw source paths.
+Task-owner overrides generate a new manifest while preserving append-only historical provenance. The `preview-overrides` command calculates the corrected semantic dataset digest before the calibration sign-off is generated. Signed training requires every manifest entry to share the identical sign-off ID and verifies dataset integrity prior to fitting.
 
-### Dataset provenance
+Following retraining, the complete model disagreement cohort must be reviewed. Deployment sign-off binds:
 
-- Both garage validation datasets are GPT-mined and visually audited. The 444 set is not human-curated ground truth.
-- "Reference" means it was sealed as an external comparison set during the independent 839 mining run, not that its labels are infallible.
+- Calibration sign-off ID
+- Classifier checkpoint digest
+- Completed review queue digest
+- Comparison ID
+- Reviewed operating threshold
 
-### Human calibration gate and label precedence
+Export requires an explicit owner label, reviewer, review date, and completion flag on every row. It verifies cohort membership, model and universe hashes, threshold equality, image-size provenance, and sign-off contents before loading the backbone for ONNX conversion.
 
-- AI visual audit is a scalable proposal and review layer, not the final authority on product semantics.
-- Before declaring mining complete, the agent presents boundary cases and representative model disagreements to the task owner and asks two separate questions:
-  1. Does the current yes/no definition match the business and safety policy, including partial, transitional, occluded, or otherwise ambiguous states?
-  2. Do the surfaced failure cases reveal incorrect auto-labels or a systematic blind spot?
-- Label precedence is `owner_business_review` over independent visual audit over local-VLM proposal. Overrides preserve an append-only `label_history`; the CLI-supplied source is authoritative and cannot be replaced by override content.
-- `apply-overrides` requires an approved calibration sign-off artifact, rejects source/output aliases including hardlinks, materializes a new manifest rather than mutating the source, and verifies its semantic image/label digest. It binds every output record to the sign-off content ID.
-- Training requires all rows in a signed manifest to carry the same calibration sign-off ID, verifies the dataset digest again, and propagates both into probe metadata.
-- `preview-overrides` computes the corrected semantic digest before the owner creates the calibration sign-off, so no external helper script is required.
-- Retraining creates a new final review queue whose comparison identity includes score-artifact hashes, thresholds, shared-universe size, and full disagreement count. Deployment waits until every row is explicitly owner-reviewed. A separate deployment sign-off binds the calibration sign-off ID, classifier file digest, completed review-queue digest, and comparison ID; ONNX export rejects truncated, stale, or mismatched cohorts.
-- The new manifest must be split, trained, calibrated, scored, and visualized again.
-- The loop pauses again if retraining reveals a materially different set of boundary cases. The agent must not silently promote a second AI audit to owner truth.
+## Design Decisions
 
-## Boundaries
+### Frozen backbone instead of fine-tuning
 
-- No backbone fine-tuning.
-- No NPU-specific conversion (RKNN, etc.).
-- No real-time video inference (batch/frame-by-frame only).
-- The classifier is a fast pre-filter, not a safety-critical decision-maker.
-- The workbench is static and read-only; it does not edit manifests in the browser.
+Small audited datasets suffice for training linear probes, but are generally too small for stable backbone fine-tuning. Caching frozen embeddings makes repeated training runs and active sampling passes fast and reproducible.
 
-## Future Extensions
+### CLS token instead of patch tokens
 
-- Augmentation: multi-pass Inception-crop feature extraction (average CLS tokens across augmented passes).
-- ConvNeXt distilled variant for NPU-friendly deployment.
-- Browser-side label correction with a reviewed JSONL export.
-- More than two simultaneous model score artifacts.
+The product targets image-level binary classification. The CLS token supplies a global semantic representation. Patch tokens would introduce additional complexity suitable for localization or dense prediction, which fall outside the scope of this skill.
+
+### Resolution sweep instead of a fixed shape
+
+DINOv3 supports non-square inputs via Rotary Position Embeddings (RoPE). The workflow maintains the original aspect ratio as a candidate, rather than assuming that square resizing or native resolution is optimal. Validation AP selects the winning resolution from an explicit candidate sweep.
+
+### Provider-neutral audit, optional LM Studio adapter
+
+Visual auditing is capability-based rather than provider-specific. The agent can use any strong vision model available in its environment or rely on a human reviewer. The built-in `label` command provides an OpenAI-compatible LM Studio adapter for low-cost candidate proposals; it is not the sole acceptable source for audited manifests.
+
+### Static workbench instead of a notebook
+
+Static web pages are portable, viewable on mobile viewports, and easy to serve via a strict path allowlist. They intentionally refrain from modifying source manifests directly. All corrections remain explicit JSONL artifacts processed through the CLI.
+
+### Fail-closed deployment
+
+Cryptographic hashes do not guarantee that a human decision was correct. They ensure that the reviewed data, evaluated model, and exported artifacts are identical. This prevents accidental exports following retraining, queue truncation, threshold drift, or artifact substitution.
+
+## Privacy And Security
+
+- The `data/` and `models/` directories are gitignored and must store all private or generated artifacts.
+- The workbench web server defaults to loopback (`127.0.0.1`) and serves only allowlisted HTML and JPEG files.
+- Access to JSONL, NPZ, model checkpoints, path traversal patterns, query-string overrides, and symlinks is denied.
+- Generated HTML files do not contain absolute file system paths.
+- Binding to `0.0.0.0` requires explicit user consent and does not provide authentication or encryption.
+- Agents must inspect staged files before committing; `.gitignore` rules do not prevent committing previously tracked files.
+
+## Boundaries And Future Work
+
+Current system boundaries:
+
+- No backbone fine-tuning
+- No general object detection or segmentation
+- No real-time video serving or NPU conversion
+- No browser-side manifest editing
+- Comparison restricted to exactly two models
+- No public real-backbone end-to-end integration test in CI
+
+Future extensions may include multi-crop feature averaging, a resumable active-learning loop orchestrator, support for comparing more than two models, browser-based review exports, and hardware-specific deployment acceleration.
