@@ -5,6 +5,7 @@ data/
 *.mov
 *.mkv
 models/
+docs/tmp_*.md
 *.onnx
 *.pt
 *.safetensors

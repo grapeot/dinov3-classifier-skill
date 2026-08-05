@@ -5,6 +5,7 @@
 - **Type**: agent workflow
 - **Use when**: a user has an unlabeled image collection or video and wants a lightweight binary visual classifier
 - **Primary output**: a reviewed ONNX model containing a frozen DINOv3 backbone and linear probe
+- **Optional output**: a provenance-bound CNN student candidate for hardware-specific evaluation
 - **Companion output**: an optional deployment prompt for a downstream agent
 
 ## Mission
@@ -27,6 +28,7 @@ Before declaring the task complete, verify all of the following:
 8. Dataset boundaries and complete two-model disagreement cohorts were surfaced in the workbench.
 9. The human task owner confirmed business semantics and reviewed the final post-retraining cohort.
 10. Calibration data, classifier checkpoint, threshold, review queue, and deployment sign-off all match before ONNX export.
+11. If a CNN student was trained, its teacher rows, sampling contract, preprocessing, threshold, and hardware validation status are reported separately from the reviewed teacher.
 
 ## Non-Negotiable Boundaries
 
@@ -61,7 +63,7 @@ Read `AGENTS.md`, this file, `docs/rfc.md`, and `docs/test.md`. Inspect the curr
 ```bash
 uv venv
 source .venv/bin/activate
-uv pip install -e '.[dev,inference]'
+uv pip install -e '.[dev,inference,distillation]'
 pytest -q
 ```
 
@@ -379,7 +381,74 @@ Repeat splitting, training, validation threshold derivation, full-universe scori
 
 Copy the private model queue to a new reviewed artifact. For every row, preserve all identity fields and add `owner_label` (`yes` or `no`), `owner_reviewer`, `owner_reviewed_at`, and `"owner_reviewed": true`. Do not truncate, reorder, duplicate, or substitute cohort items. Re-generate the workbench if any label edit triggers another retraining cycle.
 
-## Phase 5: Deployment
+## Phase 5: Optional CNN Student Distillation
+
+Use this phase when the reviewed DINOv3 model is too large or slow for the target device and a timm CNN is a plausible deployment architecture. Do not distill merely because a large unlabeled universe exists. First freeze a single-head teacher probe, leakage-resistant split manifest, and input-resolution provenance.
+
+### Export a split-safe teacher artifact
+
+The teacher probe must have been trained by the current CLI with an explicit `--split`; teacher export rejects legacy probes that cannot prove their exact training paths and labels. Current embedding caches include per-image SHA-256 values, and student training rejects selected images that were removed or modified after embedding/export.
+
+```bash
+dinov3-classifier export-teacher \
+  --embeddings ./data/all_embeddings_best_size.npz \
+  --classifier ./models/classifier_owner_corrected.pt \
+  --split-manifest ./data/manifest_split.jsonl \
+  --split train \
+  --strata <date-or-session-field> \
+  --output ./data/distillation/teacher_train.npz
+```
+
+For `date`, paths may encode the stratum. For fields such as `session` or `location`, the split manifest must include every embedding path because the value cannot be reconstructed safely from an arbitrary path. Universe rows may be unlabeled in both train and validation; student metrics use only explicitly labeled validation rows. Export fails on unknown strata, cross-split strata, missing owner-labeled images, duplicate paths, or mismatched probe provenance.
+
+Use `--labeled-only` to create a small teacher artifact for hard-label and labeled-logit baselines. Use the full train-strata artifact for unlabeled logit or embedding distillation. Validation rows must never enter either artifact.
+
+### Establish whether the full universe is practical
+
+Run a one-epoch full-universe benchmark before launching a multi-recipe or multi-seed experiment. Estimate the complete matrix cost from measured wall time, not image count alone. Keep the full universe when it is affordable and materially diverse.
+
+Use capped subsampling when the projected matrix exceeds the agreed compute budget or when dense video frames create substantial temporal redundancy:
+
+```bash
+dinov3-classifier distill \
+  --teacher-artifact ./data/distillation/teacher_train.npz \
+  --manifest ./data/manifest_split.jsonl \
+  --architecture <timm-cnn-architecture> \
+  --image-size <student-width>x<student-height> \
+  --hard-weight 1 \
+  --logit-weight 1 \
+  --embedding-weight 0.25 \
+  --temperature 2 \
+  --balanced-hard \
+  --max-teacher-rows <cap> \
+  --selection-seed 42 \
+  --seed <student-seed> \
+  --output-dir ./data/distillation/runs/<recipe>-<student-seed>
+```
+
+The cap is deterministic stratified subsampling, not sample duplication. It always retains every owner-labeled train row, then allocates unlabeled rows proportionally across leakage-resistant strata and teacher-logit deciles. If any unlabeled rows are selected, every non-empty stratum/logit cell receives at least one row; an undersized cap fails closed. This increases the relative density of labels but does not replace `--balanced-hard` and does not change the train/validation split.
+
+Keep `--selection-seed` fixed across loss recipes, architectures, and student seeds. Change only `--seed` when measuring training variance. Record the source-row count, selected-row count, ordered selected-path digest, selected cell counts, and both seeds from `summary.json`. If the cap changes, prior runs are not directly comparable.
+
+### Compare losses before scaling the architecture
+
+At minimum, distinguish these questions:
+
+| Recipe | Teacher rows | Hard | Logit | Embedding |
+|---|---|---:|---:|---:|
+| H | labeled only | 1 | 0 | 0 |
+| L-S | labeled only | 1 | 1 | 0 |
+| L-U | selected/full train universe | 1 | 1 | 0 |
+| E-U | selected/full train universe | 1 | 0 | nonzero |
+| LE-U | selected/full train universe | 1 | 1 | nonzero |
+
+Run multiple student seeds against the identical teacher selection. Compare validation AP and the validation-derived operating point; do not select a recipe from one favorable seed. Move only the accepted recipe to a larger student architecture.
+
+The embedding projector is training-only. Candidate deployment checkpoints and ONNX graphs exclude it. Candidate checkpoints bind the teacher artifact, manifest, timm version, preprocessing, label semantics, validation threshold, training configuration, and teacher selection.
+
+`distill` intentionally does not export ONNX. A distilled student changes the model boundary and requires student-specific full-universe scoring, disagreement review, owner approval, quantization validation, and a gated export path. Until those steps exist and pass, report it as a candidate checkpoint rather than a deployable model. Quantized models require their own validation threshold; never inherit the float threshold automatically.
+
+## Phase 6: Deployment
 
 Create a deployment sign-off only after completing final cohort review. It must contain:
 
@@ -445,6 +514,10 @@ Do not claim universal model accuracy, production readiness, or a fixed cost red
 | Resolution or embedding provenance differs | Re-embed and retrain at one verified image size |
 | Owner updates business definition | Apply explicit overrides and re-run downstream steps |
 | Retraining alters boundary or disagreement cases | Generate and review the new disagreement cohort |
+| Full-universe distillation exceeds the compute budget | Benchmark one epoch, agree on a cap, and freeze one selection seed across every comparison |
+| A teacher cap drops a stratum/logit cell | Increase the cap; do not silently compare different coverage |
+| Student seeds use different teacher rows | Invalidate the comparison and rerun with one fixed selection seed |
+| Quantization shifts student scores | Re-evaluate and derive the operating threshold on the quantized model |
 | Export threshold differs from reviewed queue | Use the reviewed validation threshold and re-sign |
 | Workbench needs mobile access | Bind to LAN only with user approval; note unauthenticated exposure |
 | Hugging Face download returns 403 | Confirm license acceptance and authentication status |

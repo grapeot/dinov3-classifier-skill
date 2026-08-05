@@ -31,13 +31,28 @@ Automated and manual tests prioritize workflow contracts that can silently compr
 - HTML escaping and optimized image asset generation
 - Static HTTP server path allowlisting, path traversal blocking, query string handling, HEAD requests, and symlink escape prevention
 
-GitHub Actions executes the synthetic test suite on Python 3.11 for pushes to `master` and pull requests.
+`tests/test_distillation.py` covers:
+
+- Teacher feature/logit/path alignment and provenance-complete probe requirements
+- Leakage-stratum selection, non-date universe manifests, cross-split rejection, and missing-label rejection
+- Hard, temperature-scaled Bernoulli logit, and centered-cosine embedding losses
+- Unbiased sparse hard-loss weighting and invalid hyperparameter rejection
+- Deterministic capped teacher selection, complete owner-label retention, stratum/logit-cell coverage, and ordered path identity
+- Unlabeled validation-universe rows, singleton-batch redistribution without row loss, and modified-image hash rejection
+- CLI forwarding of independent teacher-selection and student-training seeds
+- Candidate checkpoint metadata, teacher-center retention, and projector exclusion from deployment state
+- ONNX graph validation and hash-bound preprocessing/threshold sidecars
+- Real tagged MobileNetV4 PyTorch/ONNX Runtime logit parity when `distillation` and `inference` extras are installed
+
+GitHub Actions executes the dependency-light synthetic suite on Python 3.11 for pushes to `master` and pull requests. Optional timm/ONNX Runtime integration tests skip when those extras are absent.
 
 ## Private Integration Validation
 
 The garage case study validates the workflow through deterministic retraining and final-cohort generation on 121,467 private video frames, cached embeddings, independently mined manifests, full-universe score artifacts, and static workbenches. An earlier checkpoint passed ONNX Runtime smoke tests, but the current signed final export remains blocked on owner review. Private image files, labels, review queues, model checkpoints, and generated pages remain gitignored and are excluded from public CI fixtures.
 
 This integration pass confirms that all components operate together as intended. However, it is not reproducible in public CI and does not establish universal accuracy or latency benchmarks.
+
+The private distillation integration additionally verifies labeled-only and full-train-universe teacher artifacts, a five-recipe three-seed Small ablation with one fixed 12,000-row universe selection, MobileNetV4 Medium recipe transfer, single-file ONNX graphs, PyTorch/ONNX Runtime parity, ESP-PPQ INT16 conversion, and an ORT QDQ INT8 sensitivity proxy. ORT quantization is not RKNN simulator evidence, and local macOS runs cannot establish physical-device latency.
 
 ## Manual Release Checks
 
@@ -51,10 +66,13 @@ This integration pass confirms that all components operate together as intended.
 - Load a signed ONNX export in ONNX Runtime and compare predicted probabilities against the source PyTorch probe on reviewed frames.
 - Confirm that generated deployment prompts specify the reviewed image resolution, label names, sigmoid semantics, and threshold.
 - Confirm that every row in the final disagreement cohort has explicit task-owner review entries before creating deployment sign-offs.
+- For capped distillation, verify that every recipe and student seed uses the same ordered selection digest and selection seed.
+- Compare quantized AP, score calibration, and the quantized validation threshold; do not reuse the float threshold automatically.
 
 ## Known Test Gaps
 
 - No public integration test executes a real DINOv3 weight download, embedding pass, and ONNX export in CI.
 - Frame extraction and resolution sweeping are not exercised through external binaries in CI.
 - Mobile layout responsiveness is verified via manual inspection rather than browser automation.
-- ONNX Runtime probability equivalence relies on private integration evidence rather than an automated public test fixture.
+- Real MobileNetV4 ONNX Runtime parity is optional rather than required in the dependency-light CI job.
+- RKNN and physical ESP32-S3/Orange Pi checks are not automated in public CI. Private physical validation has covered full-split AP and threshold selection plus inference latency, memory, temperature, and sustained throttling behavior on both targets.

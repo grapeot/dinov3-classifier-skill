@@ -77,6 +77,31 @@
 - Cache the full embedding universe once. Probe training, scoring, and active sampling passes should not rerun the backbone.
 - The combined ONNX backbone and probe loaded successfully in ONNX Runtime with input shape `(batch, 3, 126, 224)`.
 
+## 2026-08-05 - Unified garage dataset handoff
+
+- Merged former reference_444 and owner_corrected_839 into `data/unified/` (1241 images; train 961 / validation 280).
+- Retrained production candidate at 224x126: validation AP 0.9765, threshold 0.2917941213, F1 0.9521.
+- Exported the unified private ONNX candidate and handed the production artifacts to the private deployment workspace.
+- Removed temporary mining intermediates and old score/label scratch files while retaining the unified dataset, embedding cache, and source video privately.
+- Future garage accumulation continues through the private incoming queue.
+
+## 2026-08-05 - CNN distillation infrastructure
+
+- Added split-safe teacher artifact export with aligned DINO features, raw single-head logits, leakage strata, image-size provenance, and source hashes. Export requires current probe metadata proving the exact training split, paths, and labels.
+- Added timm CNN student training with hard-label BCE, temperature-scaled Bernoulli logit distillation, and centered-cosine embedding distillation through a training-only projector.
+- Added deterministic teacher-universe capping. Every owner-labeled row is retained; unlabeled rows are allocated by leakage-resistant stratum and teacher-logit decile; selection seed, ordered path digest, and selected cell counts are persisted separately from the student seed.
+- Added per-image SHA-256 binding from embedding caches through teacher artifacts; selected images are revalidated before training. Unlabeled validation-universe rows participate in group isolation but not metrics, and final singleton batches are merged rather than dropped.
+- Candidate checkpoints bind architecture, exact timm version, preprocessing, labels, validation operating point, teacher/manifest hashes, training configuration, and teacher selection. The projector is excluded from candidate deployment state and ONNX graphs.
+- Removed direct ONNX export from `distill`. Distilled students remain candidates until student-specific scoring, complete disagreement review, deployment sign-off, quantization validation, and a gated export command exist.
+- Verified tagged MobileNetV4 Small and Medium output 1,280-dimensional pre-logit features despite stale model metadata. Dummy-forward feature probing and singleton-batch handling prevent shape and pooled-BatchNorm failures.
+- Private labeled-only one-epoch smokes reached AP 0.9820 for MobileNetV4 Small 0.5x and AP 0.9703 for MobileNetV4 Medium. PyTorch/ONNX maximum absolute logit differences were below `2e-6`.
+- ESP-PPQ INT16 conversion produced a 2.0 MB Small artifact with 98.4% float/quant prediction agreement on a 64-row simulator subset. The Medium ORT QDQ INT8 proxy reduced 33.7 MB to 8.7 MB and preserved AP (0.9703 to 0.9699) while shifting score calibration materially. ORT is not RKNN evidence, and quantized thresholds must be derived again.
+- A provenance-complete replacement teacher probe reproduced the existing unified probe exactly with zero logit difference and validation AP 0.9765. The full train-universe artifact contains 115,548 rows over four isolated train dates.
+- Three-seed labeled-only ablation results were statistically close: H AP `0.9905 +/- 0.0013`; L-S AP `0.9912 +/- 0.0010`. A one-epoch full-universe L-U benchmark took 511.7 seconds on MPS, motivating a fixed 12,000-row capped experiment rather than silently spending 6-8 hours on the full matrix.
+- The singleton-safe final matrix superseded those preliminary labeled baselines. Mean AP over seeds 17/42/73 was H 0.99109, L-S 0.99063, L-U 0.98782, E-U 0.98953, and LE-U 0.99106. All universe runs used one 12,000-row selection digest. Because H and LE-U differed by only 0.00003 AP, the simpler H recipe was frozen; canonical Small seed 42 reached AP 0.99278 and max-F1 0.96951.
+- Moving H/seed42 to MobileNetV4 Medium did not improve validation quality: AP 0.98299 and max-F1 0.95152. Medium remains an Orange Pi conversion candidate for hardware comparison, not the accuracy winner.
+- Physical hardware validation is complete for both frozen candidates. MobileNetV4 Small ESP-DL INT16 retained AP 0.99223 on ESP32-S3 at 4.21 inference FPS, with stable memory and die temperature over 133 seconds of measured inference. MobileNetV4 Medium RKNN INT8 reached AP 0.98565 on RK3588 at 326.08 inference FPS, with stable NPU temperature and frequency over 120 seconds. Both targets require their newly derived quantized thresholds; these are isolated inference benchmarks rather than camera-to-action latency measurements.
+
 ## Remaining Gaps
 
 - No data augmentation or multi-crop feature averaging support.
@@ -84,7 +109,8 @@
 - No end-to-end integration test running a miniature embed-to-export pipeline with a live backbone; automated tests verify data contracts without downloading weights.
 - Resolution sweeping and frame extraction commands exist, but have not been executed end to end in this public repository.
 - ONNX export emits a PyTorch dynamo `dynamic_axes` deprecation warning.
-- The current deterministic classifier has not passed final owner review or been exported as the signed final ONNX; production deployment remains a separate operational step.
+- Garage production now uses a private unified ONNX candidate; public skill export still keeps the strict owner-signoff gate for generic deployments.
+- Distilled student deployment lacks a gated score/review/export path; candidate checkpoints must not be represented as deployable artifacts.
 
 ## Pitfalls
 

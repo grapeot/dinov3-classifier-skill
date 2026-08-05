@@ -64,7 +64,7 @@ git clone https://github.com/grapeot/dinov3-classifier-skill.git
 cd dinov3-classifier-skill
 uv venv
 source .venv/bin/activate
-uv pip install -e '.[dev,inference]'
+uv pip install -e '.[dev,inference,distillation]'
 pytest -q
 ```
 
@@ -83,6 +83,7 @@ LM Studio provides an optional local adapter for generating inexpensive candidat
 - Static workbenches for dataset boundaries and two-model disagreement cohorts
 - A local HTTP server that serves HTML and optimized images without exposing private JSONL queues
 - Owner override management, calibration sign-offs, deployment sign-offs, and artifact-bound ONNX export
+- Optional split-safe DINO-to-CNN distillation with deterministic capped teacher-universe sampling
 
 The CLI primitives are orchestrated step by step by the agent workflow. Run `dinov3-classifier --help` to list available subcommands. See [`skills/skill.md`](skills/skill.md) for the full execution guide.
 
@@ -104,6 +105,7 @@ Current limitations include:
 - No browser-based manifest editing
 - Workbench model comparisons are limited to two models
 - No public image test fixture that runs the full backbone end to end in continuous integration
+- Distilled students remain candidate checkpoints until student-specific review and gated export are implemented
 
 ## Documentation
 
