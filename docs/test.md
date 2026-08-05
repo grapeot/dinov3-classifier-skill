@@ -1,24 +1,60 @@
 # Test Strategy
 
-## Unit Tests
+## Goals
 
-- `tests/test_core.py`: image-size parsing/provenance, probe save/load, balanced training, threshold selection, date-safe splits, contact-sheet audit contracts, active sampling, cache alignment, and audit merging.
-- Owner override tests verify unique image validation, yes/no enforcement, prior-label preservation, source provenance, and changed-label counts.
-- `tests/test_workbench.py`: named input parsing, unique dataset boundary selection, model disagreement filtering, HTML escaping, image asset generation, JSONL review queues, and HTTP allowlisting.
+Automated and manual tests prioritize workflow contracts that can silently compromise classifier reliability: file path alignment, audit completeness, leakage-resistant splits, provenance propagation, workbench privacy boundaries, and deployment artifact identity.
 
-## Integration Tests
+## Automated Tests
 
-- Real garage run: 121,467 cached embeddings, two probes, 444/839 manifests, and full-universe score comparison.
-- Generated dataset page must contain 40 unique boundary cases (20 per dataset after deduplication).
-- Generated model page must contain every different predicted label at the configured thresholds and no matching predictions.
-- HTTP smoke test must load `/`, `/dataset.html`, `/models.html`, and an asset while returning 404 for JSONL.
+`tests/test_core.py` covers:
 
-## Manual Verification
+- Image-size parsing and embedding/probe provenance tracking
+- Deterministic and class-balanced linear probe training
+- Validation-only threshold selection
+- Date-safe dataset splits and single-class validation rejection
+- Active sampling alignment and acquisition strata selection
+- Blind contact-sheet coverage and audit merging
+- Append-only task-owner overrides and sign-off validation
+- Source/output file alias rejection, including hardlinks
+- Calibration digest propagation across training steps
+- Deployment gate rejection paths for mismatched artifacts
+- Successful complete-cohort export execution and explicit owner-verdict enforcement with heavyweight backbone calls stubbed
+- Single-head sigmoid semantics in generated deployment prompts
 
-- PR curve images visually inspected
-- ONNX model loads in `onnxruntime.InferenceSession` and produces correct predictions
-- Deployment prompt file is readable and sufficient for a downstream agent
-- Dataset page inspected on desktop and phone-sized layouts
-- All displayed model disagreements receive an independent visual verdict before drawing winner counts
-- Both LAN URLs load from a second device while the server listens on `0.0.0.0`
-- Owner reviews the surfaced boundary definitions and failure cases before deployment sign-off; retraining results are compared at a newly calibrated threshold
+`tests/test_workbench.py` covers:
+
+- Named input parsing for multi-dataset workbenches
+- Unique dataset-boundary sample selection
+- Complete two-model disagreement filtering
+- Classifier and embedding-universe identity checks
+- Exact cohort digests and non-truncated queue metadata
+- HTML escaping and optimized image asset generation
+- Static HTTP server path allowlisting, path traversal blocking, query string handling, HEAD requests, and symlink escape prevention
+
+GitHub Actions executes the synthetic test suite on Python 3.11 for pushes to `master` and pull requests.
+
+## Private Integration Validation
+
+The garage case study validates the workflow through deterministic retraining and final-cohort generation on 121,467 private video frames, cached embeddings, independently mined manifests, full-universe score artifacts, and static workbenches. An earlier checkpoint passed ONNX Runtime smoke tests, but the current signed final export remains blocked on owner review. Private image files, labels, review queues, model checkpoints, and generated pages remain gitignored and are excluded from public CI fixtures.
+
+This integration pass confirms that all components operate together as intended. However, it is not reproducible in public CI and does not establish universal accuracy or latency benchmarks.
+
+## Manual Release Checks
+
+- Execute `pytest -q` inside the project virtual environment.
+- Run `git diff --check` to detect whitespace or formatting issues.
+- Inspect `git status` and staged diffs for private paths, images, labels, API credentials, model files, and generated queues.
+- Verify that the example prompt in `README.md` references `AGENTS.md` and `skills/skill.md` correctly.
+- Inspect workbench pages on desktop and mobile viewport dimensions.
+- Verify loopback serving and explicit LAN serving modes separately.
+- Confirm that private JSONL, NPZ, and model checkpoint paths return `404` from the static server.
+- Load a signed ONNX export in ONNX Runtime and compare predicted probabilities against the source PyTorch probe on reviewed frames.
+- Confirm that generated deployment prompts specify the reviewed image resolution, label names, sigmoid semantics, and threshold.
+- Confirm that every row in the final disagreement cohort has explicit task-owner review entries before creating deployment sign-offs.
+
+## Known Test Gaps
+
+- No public integration test executes a real DINOv3 weight download, embedding pass, and ONNX export in CI.
+- Frame extraction and resolution sweeping are not exercised through external binaries in CI.
+- Mobile layout responsiveness is verified via manual inspection rather than browser automation.
+- ONNX Runtime probability equivalence relies on private integration evidence rather than an automated public test fixture.

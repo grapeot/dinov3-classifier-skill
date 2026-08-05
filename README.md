@@ -1,107 +1,119 @@
 # DINOv3 Classifier Skill
 
-A skill for building lightweight vision classifiers from unlabeled data using strong visual audit, active learning, and frozen DINOv3 features.
+Convert a repeated binary visual question into a compact, local ONNX classifier using active learning, blind visual audits, and a frozen DINOv3 backbone.
 
-## What it does
+This repository combines two core assets:
 
-Given a pile of images (or video frames) and a natural-language detection goal ("is the garage door open", "is there a cat on the couch"), this skill guides an AI agent through:
+- An AI-agent execution workflow defined in [`skills/skill.md`](skills/skill.md).
+- A Python CLI for sampling, probe training, evaluation, visual inspection, provenance verification, and ONNX export.
 
-1. **Setup** — register on HuggingFace, accept the DINOv3 License, get an access token, install LM Studio, download a local vision LLM
-2. **Mining** — embed the universe, propose seed labels, run blind audit with GPT-5.6 SOL-class vision, then iterate acquisition-stratified active learning until low-negative audits converge
-3. **Training** — extract DINOv3 CLS tokens (frozen backbone), train a linear probe, sweep resolutions keeping aspect ratio, produce PR curves
-4. **Workbench and owner gate** — inspect dataset boundaries and every full-universe model disagreement, calibrate semantics, retrain, and review the final cohort
-5. **Deployment** — export a sign-off-bound ONNX module combining backbone + classifier, with a prompt file for downstream agents
+It is designed for binary visual questions such as "is the loading bay occupied?" or "is the safety gate open?" when sending every image to a large vision-language model is too slow or too expensive.
 
-The result is a custom vision classifier that runs 3-4 orders of magnitude cheaper than the LLM it replaces (22M frozen backbone + <1K linear probe vs 35B LLM).
+## Use It With An AI Agent
+
+The most straightforward way to use this repository is to hand its URL and your task to a coding agent. For example:
+
+```text
+Install and use the DINOv3 Classifier Skill from:
+https://github.com/grapeot/dinov3-classifier-skill
+
+Read AGENTS.md and skills/skill.md before doing any work.
+
+My unlabeled images are in: <local path>
+My visual question is: <yes/no question>
+The positive class means: <business definition>
+
+Keep all source images, labels, model weights, and review queues private and
+out of git. Show me boundary cases and model disagreements for approval before
+exporting the final ONNX model. Do not use any existing labeled reference set
+during mining, training, threshold selection, or stopping.
+```
+
+The agent clones the repository, sets up the Python environment, executes the workflow, and pauses whenever task-owner decisions are required. Repository-aware CLI agents like OpenCode, Claude Code, and Codex can run this prompt directly.
+
+## What The Workflow Does
+
+1. Embeds the unlabeled image collection once using frozen DINOv3 features.
+2. Selects diverse seed images, then mines likely positives, boundary cases, and low-confidence negatives.
+3. Treats vision-model predictions as proposals and requires blind visual audits before probe training.
+4. Trains a deterministic linear probe and selects the operating threshold exclusively on validation data.
+5. Generates a mobile-friendly visual workbench for dataset boundaries and full-universe model disagreements.
+6. Applies task-owner corrections with append-only provenance records and artifact digests.
+7. Exports a combined DINOv3-plus-probe ONNX model only after reviewed artifacts and deployment sign-offs match.
+
+The heavier visual model is used during dataset creation and review. The deployed classifier runs a compact linear head over a roughly 22M-parameter frozen backbone. Latency and cost savings apply strictly to repeated inference, not to the initial mining and audit phase.
+
+## Human And AI Responsibilities
+
+The AI agent executes the workflow and inspects artifacts. A vision-capable agent may perform visual audits; otherwise, it must delegate them to a capable visual model or human reviewer. The human task owner remains responsible for defining what `yes` and `no` mean in ambiguous, partial, or safety-relevant scenarios.
+
+The deployment gate is intentionally fail-closed. Retraining surfaces a new model disagreement cohort that must be reviewed explicitly rather than inheriting verdicts from an earlier checkpoint.
 
 ## Installation
 
-This is a Markdown-based skill, not a packaged plugin. To install:
+Requirements:
 
-1. Clone this repo.
-2. Install Python deps: `uv venv && uv pip install -e '.[dev]'`
-3. Point your AI agent (OpenCode, Claude Code, Codex, etc.) at `skills/skill.md`.
-
-The skill file tells the agent everything it needs to know. No special plugin system required.
-
-## CLI
+- Python 3.10 or newer
+- [`uv`](https://docs.astral.sh/uv/)
+- Approved access to gated DINOv3 weights on Hugging Face
+- `ffmpeg` (required only when extracting frames from video files)
+- A capable visual auditor, available either directly to the agent or via a local tool such as LM Studio
 
 ```bash
-# Label a subset of images using LM Studio
-python -m dinov3_classifier label --data-dir ./data/raw --query "is the garage door open?" --count 100
-
-# Generate contact sheets for audit
-python -m dinov3_classifier contact-sheet --labels ./data/labels.jsonl --expected ./data/candidates.jsonl --output ./data/contact_sheets/ --blind
-
-# Merge complete visual audits into a leakage-aware manifest
-python -m dinov3_classifier merge-audits --expected ./data/contact_sheets/page_001.jsonl --metadata ./data/candidates.jsonl --inputs ./data/audit_001.jsonl --output ./data/audited.jsonl
-
-# Extract DINOv3 CLS tokens
-python -m dinov3_classifier extract --manifest ./data/manifest.jsonl --model ./models/dinov3-vits16
-
-# Train a class-balanced probe from the cached embedding universe
-python -m dinov3_classifier train --embeddings ./data/all_embeddings.npz --manifest ./data/audited.jsonl --image-size 224x126 --balanced --output ./models/classifier.pt
-
-# Score the universe and select the next active-learning batch
-python -m dinov3_classifier score --classifier ./models/classifier.pt --embeddings ./data/all_embeddings.npz --image-size 224x126 --output ./data/scores.npz
-python -m dinov3_classifier sample --embeddings ./data/all_embeddings.npz --method active --scores ./data/scores.npz --exclude-labels ./data/audited.jsonl --count 160 --output ./data/candidates.jsonl
-
-# Evaluate and derive an operating threshold on the validation split
-python -m dinov3_classifier evaluate --model ./models/classifier.pt --embeddings ./data/all_embeddings.npz --image-size 224x126 --manifest ./data/split.jsonl --split validation --output ./models/evaluation
-
-# Resolution sweep
-python -m dinov3_classifier sweep --manifest ./data/manifest.jsonl --model ./models/dinov3-vits16 --resolutions 224x126,384x210,480x270
-
-# Visualize two datasets' hardest labels
-python -m dinov3_classifier visualize-dataset \
-  --dataset old=./data/old.jsonl --scores old=./data/old_scores.npz \
-  --dataset new=./data/new.jsonl --scores new=./data/new_scores.npz \
-  --threshold old=0.5 --threshold new=0.5 \
-  --count 20 --output ./data/workbench
-
-# Show every different predicted label between two models
-python -m dinov3_classifier visualize-models \
-  --model-scores old=./data/old_scores.npz --model-scores new=./data/new_scores.npz \
-  --threshold old=0.5 --threshold new=0.5 \
-  --labels old=./data/old.jsonl --labels new=./data/new.jsonl \
-  --count 0 --output ./data/workbench
-
-# Serve locally; use 0.0.0.0 only when LAN/mobile access is intended
-python -m dinov3_classifier serve-workbench --directory ./data/workbench --host 0.0.0.0 --port 8765
-
-# Apply task-owner corrections without mutating the source manifest
-python -m dinov3_classifier preview-overrides \
-  --manifest ./data/mined.jsonl \
-  --overrides ./data/owner_overrides.jsonl
-
-python -m dinov3_classifier apply-overrides \
-  --manifest ./data/mined.jsonl \
-  --overrides ./data/owner_overrides.jsonl \
-  --source owner_business_review \
-  --signoff ./data/owner_signoff.json \
-  --output ./data/mined_owner_corrected.jsonl
-
-# Train the corrected manifest; its calibration sign-off ID enters probe metadata
-python -m dinov3_classifier train \
-  --embeddings ./data/all_embeddings.npz \
-  --manifest ./data/mined_owner_corrected.jsonl \
-  --image-size 224x126 --balanced \
-  --signoff ./data/owner_signoff.json \
-  --output ./models/classifier_owner_corrected.pt
-
-# After reviewing the final model queue, export with a separate deployment sign-off
-python -m dinov3_classifier export \
-  --backbone ./models/dinov3-vits16 \
-  --classifier ./models/classifier_owner_corrected.pt \
-  --image-size 224x126 \
-  --review-queue ./data/model_cases_owner_reviewed.jsonl \
-  --model-name owner-corrected \
-  --signoff ./data/deployment_signoff.json \
-  --output ./models/deployable.onnx
+git clone https://github.com/grapeot/dinov3-classifier-skill.git
+cd dinov3-classifier-skill
+uv venv
+source .venv/bin/activate
+uv pip install -e '.[dev,inference]'
+pytest -q
 ```
 
-Use `preview-overrides` to obtain the corrected semantic digest before creating the calibration sign-off. That sign-off must contain `approved: true`, non-empty `reviewer`, `reviewed_at`, and `business_rule`, plus `dataset_sha256`. Its content ID is bound to every corrected row and the trained probe. After retraining, every final review-queue row needs `owner_reviewed: true`. A separate deployment sign-off binds `calibration_signoff_id`, `classifier_sha256`, `review_queue_sha256`, and the workbench `comparison_id`; export rejects incomplete, truncated, stale, or mismatched cohorts.
+LM Studio provides an optional local adapter for generating inexpensive candidate labels. It is not an authority for ground-truth labels and is not required when the agent can audit candidates through another vision-capable path.
+
+## Main Capabilities
+
+- Frame extraction and gated weight downloads from Hugging Face
+- Full-universe CLS embedding caches with image-size provenance
+- Active sampling across diversity, cluster, and acquisition-stratified batches
+- Resumable label proposal generation
+- Blind contact sheets with stable audit IDs and exact-coverage verification
+- Leakage-resistant train/validation splits by session, date, or location
+- Class-balanced single-head linear probes and legacy two-head support
+- Precision-recall curves, average precision, validation-only threshold derivation, and resolution sweeps
+- Static workbenches for dataset boundaries and two-model disagreement cohorts
+- A local HTTP server that serves HTML and optimized images without exposing private JSONL queues
+- Owner override management, calibration sign-offs, deployment sign-offs, and artifact-bound ONNX export
+
+The CLI primitives are orchestrated step by step by the agent workflow. Run `dinov3-classifier --help` to list available subcommands. See [`skills/skill.md`](skills/skill.md) for the full execution guide.
+
+## Privacy
+
+The repository ignores common generated artifacts and everything stored under `data/` and `models/`. Keep all private files in those directories, verify staged content before committing, and do not bind the workbench server to `0.0.0.0` unless local network access is explicitly intended.
+
+The static server enforces an allowlist. It serves generated HTML pages and optimized JPEG assets while returning `404` for manifests, score files, private queues, path traversal attempts, and symlink escapes. Generated pages display filenames rather than absolute file system paths.
+
+## Validation And Limits
+
+The workflow was validated on a private garage-door dataset through deterministic retraining and generation of the final disagreement cohort. The current signed final export remains intentionally blocked on task-owner review; an earlier provisional ONNX smoke test is not the final artifact. See [`docs/case-study-garage.md`](docs/case-study-garage.md) for methodology, empirical results, and limitations.
+
+Current limitations include:
+
+- No backbone fine-tuning
+- No single-command autonomous mining loop
+- No real-time video streaming server or NPU-specific export pipeline
+- No browser-based manifest editing
+- Workbench model comparisons are limited to two models
+- No public image test fixture that runs the full backbone end to end in continuous integration
+
+## Documentation
+
+- [`skills/skill.md`](skills/skill.md): AI-agent execution workflow
+- [`docs/prd.md`](docs/prd.md): Product requirements and scope
+- [`docs/rfc.md`](docs/rfc.md): Technical architecture and design rationale
+- [`docs/test.md`](docs/test.md): Automated and manual verification strategy
+- [`docs/case-study-garage.md`](docs/case-study-garage.md): Private-data validation evidence
+- [`docs/working.md`](docs/working.md): Engineering history and open gaps
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [`LICENSE`](LICENSE).
