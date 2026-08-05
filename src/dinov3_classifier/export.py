@@ -71,6 +71,7 @@ def export_deploy_prompt(
     onnx_path: str,
     image_size: tuple[int, int],
     labels: list[str],
+    num_heads: int = 1,
     threshold: float = 0.5,
     description: str = "Custom vision classifier built with DINOv3 + linear probe.",
 ) -> Path:
@@ -80,6 +81,10 @@ def export_deploy_prompt(
     """
     h, w = image_size
     labels_str = ", ".join(labels)
+    if num_heads == 1:
+        output_description = f"- Tensor shape: (batch, 1)\n- Apply sigmoid to the logit. Labels: negative=`{labels[0]}`, positive=`{labels[1]}`."
+    else:
+        output_description = f"- Tensor shape: (batch, {num_heads})\n- Apply sigmoid independently to each head. Head labels (index order): [{labels_str}]."
     content = f"""# Deployment Prompt — DINOv3 Vision Classifier
 
 ## Model
@@ -100,9 +105,7 @@ def export_deploy_prompt(
 
 ## Output
 
-- Tensor shape: (1, {len(labels)}) or (1, 1) for single-head
-- Raw logits. Apply softmax to get probabilities.
-- Labels (index order): [{labels_str}]
+{output_description}
 
 ## Threshold
 

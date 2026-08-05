@@ -20,9 +20,16 @@ class DINOv3FeatureExtractor:
     def __init__(
         self,
         model_path: str | Path,
-        device: str = "mps",
+        device: str = "auto",
         image_size: int | tuple[int, int] | None = None,
     ):
+        if device == "auto":
+            if torch.cuda.is_available():
+                device = "cuda"
+            elif torch.backends.mps.is_available():
+                device = "mps"
+            else:
+                device = "cpu"
         self.device = device
         self.model = AutoModel.from_pretrained(str(model_path))
         if image_size is not None:
@@ -35,7 +42,7 @@ class DINOv3FeatureExtractor:
             )
         else:
             self.processor = AutoImageProcessor.from_pretrained(str(model_path))
-        self.model.to(device)
+        self.model.to(self.device)
         self.model.eval()
 
     @torch.no_grad()

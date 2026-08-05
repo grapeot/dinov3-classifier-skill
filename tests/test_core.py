@@ -492,3 +492,98 @@ def test_export_rejects_truncated_review_cohort(tmp_path):
     )
     with pytest.raises(ValueError, match="complete model-comparison cohort"):
         cmd_export(args)
+
+
+def test_export_accepts_complete_signed_review_cohort(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from argparse import Namespace
+    from dinov3_classifier.cli import cmd_export
+    from dinov3_classifier.data import file_sha256
+    from dinov3_classifier.training import LinearProbe
+    import dinov3_classifier.export as export_module
+    from transformers import AutoModel
+
+    classifier = tmp_path / "probe.pt"
+    LinearProbe(2).save(str(classifier), metadata={"image_size": "224x126", "owner_signoff_id": "calibration"})
+    models = {
+        "reference": {"probability": 0.1, "prediction": "no", "threshold": 0.5},
+        "candidate": {"probability": 0.9, "prediction": "yes", "threshold": 0.4},
+    }
+    cohort_payload = [{"image": "a.jpg", "models": models}]
+    cohort_digest = hashlib.sha256(
+        json.dumps(cohort_payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    queue = tmp_path / "queue.jsonl"
+    queue.write_text(json.dumps({
+        "image": "a.jpg",
+        "models": models,
+        "owner_reviewed": True,
+        "owner_label": "yes",
+        "owner_reviewer": "task owner",
+        "owner_reviewed_at": "2026-08-04",
+        "comparison_id": "comparison",
+        "comparison_complete": True,
+        "total_disagreements": 1,
+        "cohort_sha256": cohort_digest,
+        "classifier_sha256": {"reference": "reference-hash", "candidate": file_sha256(classifier)},
+        "universe_sha256": {"reference": "universe", "candidate": "universe"},
+    }) + "\n")
+    signoff = tmp_path / "deployment.json"
+    signoff.write_text(json.dumps({
+        "approved": True,
+        "reviewer": "owner",
+        "business_rule": "Any visible opening is yes.",
+        "reviewed_at": "2026-08-04",
+        "calibration_signoff_id": "calibration",
+        "classifier_sha256": file_sha256(classifier),
+        "review_queue_sha256": file_sha256(queue),
+        "comparison_id": "comparison",
+        "threshold": 0.4,
+    }))
+    output = tmp_path / "model.onnx"
+    args = Namespace(
+        signoff=str(signoff),
+        classifier=str(classifier),
+        review_queue=str(queue),
+        model_name="candidate",
+        image_size="224x126",
+        threshold=0.4,
+        backbone="unused",
+        output=str(output),
+        export_prompt=False,
+    )
+    review_record = json.loads(queue.read_text())
+    review_record.pop("owner_label")
+    queue.write_text(json.dumps(review_record) + "\n")
+    signoff_data = json.loads(signoff.read_text())
+    signoff_data["review_queue_sha256"] = file_sha256(queue)
+    signoff.write_text(json.dumps(signoff_data))
+    with pytest.raises(ValueError, match="explicit owner verdict"):
+        cmd_export(args)
+
+    review_record["owner_label"] = "yes"
+    queue.write_text(json.dumps(review_record) + "\n")
+    signoff_data["review_queue_sha256"] = file_sha256(queue)
+    signoff.write_text(json.dumps(signoff_data))
+    monkeypatch.setattr(AutoModel, "from_pretrained", lambda _: object())
+    monkeypatch.setattr(export_module, "export_onnx", lambda *unused, **kwargs: output)
+
+    assert cmd_export(args) == 0
+
+
+def test_deploy_prompt_uses_sigmoid_and_binary_label_semantics(tmp_path):
+    from dinov3_classifier.export import export_deploy_prompt
+
+    output = export_deploy_prompt(
+        tmp_path / "deploy.md",
+        "model.onnx",
+        (126, 224),
+        ["closed", "open"],
+        num_heads=1,
+        threshold=0.4,
+    )
+    content = output.read_text()
+    assert "Apply sigmoid to the logit" in content
+    assert "negative=`closed`, positive=`open`" in content
+    assert "softmax" not in content.lower()
