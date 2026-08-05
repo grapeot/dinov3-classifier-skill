@@ -75,4 +75,4 @@ The private distillation integration additionally verifies labeled-only and full
 - Frame extraction and resolution sweeping are not exercised through external binaries in CI.
 - Mobile layout responsiveness is verified via manual inspection rather than browser automation.
 - Real MobileNetV4 ONNX Runtime parity is optional rather than required in the dependency-light CI job.
-- RKNN simulator and physical ESP32/Orange Pi latency remain hardware-environment checks.
+- RKNN and physical ESP32-S3/Orange Pi checks are not automated in public CI. Private physical validation has covered full-split AP and threshold selection plus inference latency, memory, temperature, and sustained throttling behavior on both targets.

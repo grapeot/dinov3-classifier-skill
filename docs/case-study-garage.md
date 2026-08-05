@@ -59,6 +59,25 @@ A provisional ONNX model exported from an earlier corrected checkpoint passed an
 - Capable vision models could identify visual features, but could not define the owner's domain security policy.
 - Retraining invalidated the previous boundary cohort, requiring a fresh review gate.
 
+## Unified Handoff
+
+After the independent mining and owner-calibration experiments, the two garage label sets were merged into one retained training set:
+
+- 1241 unique images
+- 456 positive / 785 negative
+- date-safe split: 961 train / 280 validation
+- 4 overlap conflicts resolved by preferring the owner-corrected-839 label
+
+The resulting production candidate was trained at 224x126 with balanced loss and seed 42:
+
+- validation AP 0.9765
+- threshold 0.2917941213
+- precision 0.9298
+- recall 0.9755
+- F1 0.9521
+
+This unified set is now the only garage training track. Temporary mining intermediates were removed, while continuous accumulation remains in a private incoming queue.
+
 ## Privacy
 
 Source video files, extracted frames, labels, embeddings, review queues, model checkpoints, workbench assets, and ONNX models remain inside gitignored local directories. This document presents aggregate counts and summary evaluation metrics only.
