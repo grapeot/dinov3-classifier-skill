@@ -52,7 +52,7 @@ The garage case study validates the workflow through deterministic retraining an
 
 This integration pass confirms that all components operate together as intended. However, it is not reproducible in public CI and does not establish universal accuracy or latency benchmarks.
 
-The private distillation integration additionally verifies labeled-only and full-train-universe teacher artifacts, MobileNetV4 Small/Medium one-epoch training, single-file ONNX graphs, PyTorch/ONNX Runtime parity, ESP-PPQ INT16 conversion, and an ORT QDQ INT8 sensitivity proxy. ORT quantization is not RKNN simulator evidence, and local macOS runs cannot establish physical-device latency.
+The private distillation integration additionally verifies labeled-only and full-train-universe teacher artifacts, a five-recipe three-seed Small ablation with one fixed 12,000-row universe selection, MobileNetV4 Medium recipe transfer, single-file ONNX graphs, PyTorch/ONNX Runtime parity, ESP-PPQ INT16 conversion, and an ORT QDQ INT8 sensitivity proxy. ORT quantization is not RKNN simulator evidence, and local macOS runs cannot establish physical-device latency.
 
 ## Manual Release Checks
 

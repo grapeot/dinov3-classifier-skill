@@ -90,6 +90,8 @@
 - ESP-PPQ INT16 conversion produced a 2.0 MB Small artifact with 98.4% float/quant prediction agreement on a 64-row simulator subset. The Medium ORT QDQ INT8 proxy reduced 33.7 MB to 8.7 MB and preserved AP (0.9703 to 0.9699) while shifting score calibration materially. ORT is not RKNN evidence, and quantized thresholds must be derived again.
 - A provenance-complete replacement teacher probe reproduced the existing unified probe exactly with zero logit difference and validation AP 0.9765. The full train-universe artifact contains 115,548 rows over four isolated train dates.
 - Three-seed labeled-only ablation results were statistically close: H AP `0.9905 +/- 0.0013`; L-S AP `0.9912 +/- 0.0010`. A one-epoch full-universe L-U benchmark took 511.7 seconds on MPS, motivating a fixed 12,000-row capped experiment rather than silently spending 6-8 hours on the full matrix.
+- The singleton-safe final matrix superseded those preliminary labeled baselines. Mean AP over seeds 17/42/73 was H 0.99109, L-S 0.99063, L-U 0.98782, E-U 0.98953, and LE-U 0.99106. All universe runs used one 12,000-row selection digest. Because H and LE-U differed by only 0.00003 AP, the simpler H recipe was frozen; canonical Small seed 42 reached AP 0.99278 and max-F1 0.96951.
+- Moving H/seed42 to MobileNetV4 Medium did not improve validation quality: AP 0.98299 and max-F1 0.95152. Medium remains an Orange Pi conversion candidate for hardware comparison, not the accuracy winner.
 - RKNN conversion remains blocked until a supported Linux toolkit environment or Orange Pi hardware is available. No physical-device latency claim has been made.
 
 ## Remaining Gaps
