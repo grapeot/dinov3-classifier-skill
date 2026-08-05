@@ -52,6 +52,7 @@ def train_torch_probe(
     lr: float = 0.01,
     epochs: int = 200,
     balanced: bool = False,
+    seed: int = 42,
 ) -> LinearProbe:
     """Train a PyTorch linear probe. Supports single-head (labels is 1D) or dual-head (labels is list of 2 arrays)."""
     x = torch.from_numpy(features).float()
@@ -62,6 +63,7 @@ def train_torch_probe(
         num_heads = 1
         y_list = [torch.from_numpy(labels).float()]
 
+    torch.manual_seed(seed)
     model = LinearProbe(in_dim, num_heads)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     criteria = []

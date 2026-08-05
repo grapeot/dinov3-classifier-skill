@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -81,6 +82,113 @@ def validate_image_coverage(actual_records: list[dict], expected_records: list[d
     unexpected = sorted(set(actual) - set(expected))
     if missing or unexpected:
         raise ValueError(f"image coverage mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
+
+
+def apply_label_overrides(
+    records: list[dict],
+    overrides: list[dict],
+    source: str = "owner_review",
+    signoff_id: str | None = None,
+) -> tuple[list[dict], int]:
+    """Apply explicit label overrides while preserving prior-label provenance."""
+    by_image = {}
+    for record in records:
+        image = record.get("image")
+        if not isinstance(image, str) or not image.strip() or image in by_image:
+            raise ValueError("manifest records require unique non-empty image paths")
+        by_image[image] = dict(record)
+    if not signoff_id:
+        raise ValueError("owner overrides require a signoff ID")
+    if not source.strip():
+        raise ValueError("override source cannot be empty")
+    seen = set()
+    changed = 0
+    for override in overrides:
+        image = override.get("image")
+        label = override.get("label")
+        if not isinstance(image, str) or not image.strip() or label not in {"yes", "no"}:
+            raise ValueError("overrides require image and yes/no label")
+        if image in seen:
+            raise ValueError(f"duplicate override image: {image}")
+        if image not in by_image:
+            raise ValueError(f"override image not found in manifest: {image}")
+        seen.add(image)
+        record = by_image[image]
+        previous = record.get("label")
+        reason = override.get("reason")
+        if (
+            previous == label
+            and record.get("label_source") == source
+            and record.get("owner_signoff_id") == signoff_id
+            and record.get("override_reason") == reason
+        ):
+            continue
+        if previous != label:
+            changed += 1
+        history = list(record.get("label_history", []))
+        history.append({
+            "label": previous,
+            "label_source": record.get("label_source"),
+            "override_reason": record.get("override_reason"),
+            "owner_signoff_id": record.get("owner_signoff_id"),
+        })
+        record.update({
+            "label": label,
+            "previous_label": previous,
+            "previous_label_source": record.get("label_source"),
+            "label_history": history,
+            "label_source": source,
+            "override_reason": reason,
+            "owner_signoff_id": signoff_id,
+        })
+    for record in by_image.values():
+        previous_signoff = record.get("owner_signoff_id")
+        record.setdefault("owner_signoff_history", [])
+        if previous_signoff != signoff_id:
+            signoff_history = list(record.get("owner_signoff_history", []))
+            if previous_signoff:
+                signoff_history.append(previous_signoff)
+            record["owner_signoff_history"] = signoff_history
+        record["owner_signoff_id"] = signoff_id
+    return list(by_image.values()), changed
+
+
+def load_owner_signoff(path: str | Path) -> dict:
+    """Validate an explicit owner sign-off and return it with a stable content ID."""
+    with open(path, encoding="utf-8") as f:
+        signoff = json.load(f)
+    if signoff.get("approved") is not True:
+        raise ValueError("owner sign-off must set approved=true")
+    for field in ("reviewer", "business_rule", "reviewed_at"):
+        if not isinstance(signoff.get(field), str) or not signoff[field].strip():
+            raise ValueError(f"owner sign-off requires non-empty {field}")
+    canonical = json.dumps(signoff, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    signoff["signoff_id"] = hashlib.sha256(canonical.encode()).hexdigest()
+    return signoff
+
+
+def file_sha256(path: str | Path) -> str:
+    """Hash a file without loading large artifacts into memory."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def manifest_semantic_sha256(records: list[dict]) -> str:
+    """Hash the path/label dataset semantics independently of JSONL formatting."""
+    pairs = []
+    for record in records:
+        image = record.get("image")
+        label = record.get("label")
+        if not isinstance(image, str) or not image.strip() or label not in {"yes", "no"}:
+            raise ValueError("semantic manifest digest requires image and yes/no label")
+        pairs.append((image, label))
+    if len(pairs) != len({image for image, _ in pairs}):
+        raise ValueError("semantic manifest digest requires unique image paths")
+    canonical = json.dumps(sorted(pairs), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def validate_audit_coverage(audit_paths: list[str | Path], expected_paths: list[str | Path]) -> None:
