@@ -127,6 +127,7 @@ Current limitations include:
 - [`docs/rfc.md`](docs/rfc.md): Technical architecture and design rationale
 - [`docs/test.md`](docs/test.md): Automated and manual verification strategy
 - [`docs/case-study-garage.md`](docs/case-study-garage.md): Private-data validation evidence
+- [`docs/benchmark.md`](docs/benchmark.md): Cross-target latency, FPS, AP, and parameter count comparison
 - [`docs/working.md`](docs/working.md): Engineering history and open gaps
 
 ## License
